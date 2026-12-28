@@ -1,0 +1,137 @@
+# Apex Iron Gym — Single-Gym Membership Management System
+
+Full-stack web application with two separate, responsive portals (**Customer Portal** and **Admin Portal**) backed by a shared **FastAPI** REST API and **PostgreSQL** database with real-time Server-Sent Events (SSE) synchronization.
+
+## Architecture
+
+```
+Customer Portal (React + TS + Tailwind) ──┐
+                                          ├──▶ FastAPI Backend (/api/v1 + SSE) ──▶ PostgreSQL
+Admin Portal    (React + TS + Recharts) ──┘            │
+                                                       ├── Razorpay API & Webhooks (HMAC-SHA256)
+                                                       ├── PDF Receipts, Member Cards (QR), Reports
+                                                       └── SMTP Email / OTP Provider Hooks
+```
+
+## Key Features Implemented
+
+### Customer Portal (`/`, `/plans`, `/login`, `/register`, `/checkout`, `/dashboard`, `/profile`, `/payments`, `/membership-card`, `/renew`, `/notifications`, `/verify/:code`)
+- Dynamic dark-theme landing page with gym branding, live database plans, facilities, operating hours, contact details, and Google Maps embed.
+- Registration, secure Argon2 + JWT login with refresh-token rotation, OTP mobile verification, and OTP password recovery.
+- Step-by-step checkout with authoritative backend price calculation, coupon validation (non-stacking by default), **Razorpay** online payment verification, and **Cash/UPI at Gym** offline pending workflow.
+- Customer dashboard displaying active status, remaining days, start/expiry dates, recent transactions, notifications, and renewal policy notice.
+- Digital membership card with opaque QR token (no PII exposed), public `/verify/:code` endpoint, and downloadable PDF card.
+- Payment history table with downloadable PDF receipts.
+
+### Admin Portal (`/admin/login`, `/admin/*`)
+- Separate role-based portal (**OWNER** and **STAFF**).
+- Live dashboard with 8 KPI cards and 6 Recharts visualizations (Monthly Revenue, Membership Sales, Active vs Expired, Popular Plans, Payment Methods, Registration Trends) — zero hardcoded numbers.
+- Customer management (search, status/date filters, profile details, history, edit, deactivate).
+- Membership plan management (create, edit, update prices, activate/deactivate, archive without deleting historical plans).
+- Discount & coupon management (percentage, fixed amount, special price, validity dates, max usage & per-customer limits, min purchase).
+- Payment management (filters, offline Cash/UPI confirmation with reference & staff attribution, Owner-only refunds, PDF receipt downloads).
+- Membership management (search by membership number, suspend/reactivate/cancel with audit history).
+- Revenue reports with date range filtering + CSV & PDF export.
+- Broadcast announcements & expiry reminders, Owner-only Staff & Roles management, immutable Audit Logs, and Gym Settings (tax, renewal policy, offline instructions, Razorpay configuration status).
+
+### Database Schema (16 Tables via SQLAlchemy 2.0 + Alembic)
+`users`, `customer_profiles`, `admin_profiles`, `membership_plans`, `registrations`, `memberships`, `payments`, `payment_transactions`, `coupons`, `coupon_redemptions`, `notifications`, `membership_history`, `gym_settings`, `audit_logs`, `refresh_tokens`, `otp_codes`.
+
+All monetary fields use `NUMERIC(12,2)` (never floats), IDs use `UUID`, and timestamps are stored in UTC.
+
+---
+
+## Local Development Setup
+
+### 1. Backend (FastAPI)
+
+> **Note:** `backend/.env` is currently set to `sqlite:///./gym_dev.db` strictly because PostgreSQL was not installed on this local Windows machine. For PostgreSQL (recommended for staging/production), start Postgres or `docker compose up -d db` and set:
+> ```env
+> DATABASE_URL=postgresql+psycopg2://gym_user:gym_pass@localhost:5432/gym_db
+> ```
+
+```powershell
+cd backend
+.\.venv\Scripts\activate      # On Linux/macOS: source .venv/bin/activate
+alembic upgrade head          # Apply database migrations
+python -m app.services.seed   # Idempotently seed gym settings, owner, staff, and sample plans
+uvicorn app.main:app --reload --port 8000
+```
+
+Interactive API docs: **http://localhost:8000/docs**
+
+#### Default Seeded Accounts (change immediately after first login!)
+| Role | Email | Mobile | Password |
+|---|---|---|---|
+| **OWNER / Admin** | `owner@apexiron.gym` | `9000000001` | `ChangeMe@Owner123!` |
+| **STAFF** | `staff@apexiron.gym` | `9000000002` | `ChangeMe@Staff123!` |
+
+Override these via `SEED_OWNER_*` and `SEED_STAFF_*` in `backend/.env`.
+
+### 2. Frontend (Customer + Admin Portals)
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+- Customer Portal: **http://localhost:5173**
+- Admin Portal: **http://localhost:5173/admin/login**
+
+### 3. Automated Tests
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pytest -v
+```
+
+---
+
+## Environment Variables & Integrations
+
+Copy `backend/.env.example` to `backend/.env`:
+
+- **Razorpay (Online Payments & Webhooks):**
+  - `RAZORPAY_KEY_ID` — Public key ID (returned to checkout)
+  - `RAZORPAY_KEY_SECRET` — Secret key (never sent to frontend)
+  - `RAZORPAY_WEBHOOK_SECRET` — Webhook secret for `POST /api/v1/webhooks/razorpay` (verified against raw request body)
+- **Email (SMTP):**
+  - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_USE_TLS`
+- **OTP / SMS:**
+  - In development (`ENVIRONMENT=development` and `OTP_DEV_LOG_ONLY=true`), OTPs are logged and returned as a dev hint for testing. Set `OTP_DEV_LOG_ONLY=false` and configure `SMS_PROVIDER` + `SMS_API_KEY` in production.
+- **Security:**
+  - Generate a strong `SECRET_KEY`: `python -c "import secrets; print(secrets.token_urlsafe(64))"`
+  - Set `COOKIE_SECURE=true` behind HTTPS.
+
+---
+
+## Production Deployment
+
+### Option A: One-Click Render Blueprint (`render.yaml`)
+
+1. Push this repository to GitHub (the repo already includes [render.yaml](render.yaml)).
+2. Go to [dashboard.render.com](https://dashboard.render.com) → **New +** → **Blueprint** → connect your GitHub repository.
+3. Render automatically provisions:
+   - **`apex-iron-db`** — Managed PostgreSQL database
+   - **`apex-iron-api`** — FastAPI backend (Python 3.11.9, runs `alembic upgrade head && python -m app.services.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT`)
+   - **`apex-iron-web`** — Static React + Vite frontend with SPA rewrite (`/* -> /index.html`)
+4. Enter values for the prompted secret env vars on `apex-iron-api` (`SEED_OWNER_PASSWORD`, `SEED_STAFF_PASSWORD`, and optional `RAZORPAY_*` / `SMTP_*` keys).
+5. If Render assigns suffixed URLs (e.g. `apex-iron-api-xxxx.onrender.com`), update:
+   - `VITE_API_BASE_URL` on `apex-iron-web` → `https://<your-api-url>/api/v1` (then trigger a manual redeploy of `apex-iron-web`)
+   - `FRONTEND_BASE_URL` and `CORS_ORIGINS` on `apex-iron-api` → `https://<your-web-url>`
+
+### Option B: Docker Compose
+
+```bash
+cp backend/.env.example backend/.env
+# Edit backend/.env with PostgreSQL, SECRET_KEY, CORS_ORIGINS, FRONTEND_BASE_URL, and Razorpay keys
+docker compose up -d --build
+docker compose exec backend python -m app.services.seed
+```
+
+Suggested production domain layout:
+- `www.yourgymdomain.com` — Customer Portal
+- `admin.yourgymdomain.com` — Admin Portal (routing to `/admin`)
+- `api.yourgymdomain.com` — FastAPI Backend
+- Register webhook URL: `https://api.yourgymdomain.com/api/v1/webhooks/razorpay`
