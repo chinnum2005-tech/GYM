@@ -188,7 +188,11 @@ export const AdminPlans: React.FC = () => {
                   <Button
                     variant="danger"
                     size="sm"
-                    onClick={() => patchStatusMut.mutate({ id: p.id, is_archived: true })}
+                    onClick={() => {
+                      if (window.confirm(`Archive "${p.name}"? Existing memberships stay intact, and it will be hidden from new purchases.`)) {
+                        patchStatusMut.mutate({ id: p.id, is_archived: true })
+                      }
+                    }}
                   >
                     <Archive className="h-3.5 w-3.5" /> Archive
                   </Button>

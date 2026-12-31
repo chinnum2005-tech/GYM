@@ -197,9 +197,9 @@ export const LandingPage: React.FC = () => {
                 <Button
                   className="w-full mt-6"
                   variant={p.is_featured ? 'primary' : 'secondary'}
-                  onClick={() => navigate(`/checkout?planId=${p.id}`)}
+                  onClick={() => navigate(`/submit-request?planId=${p.id}`)}
                 >
-                  Choose {p.name}
+                  Request {p.name}
                 </Button>
               </Card>
             ))}

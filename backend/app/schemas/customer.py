@@ -49,6 +49,14 @@ class CompleteProfileRequest(BaseModel):
     emergency_contact_phone: str = Field(..., min_length=10, max_length=20)
     fitness_goal: str | None = Field(default=None, max_length=255)
 
+    @field_validator("emergency_contact_phone")
+    @classmethod
+    def clean_complete_emergency_phone(cls, v: str) -> str:
+        digits = "".join(ch for ch in v if ch.isdigit())
+        if len(digits) < 10 or len(digits) > 15:
+            raise ValueError("Enter a valid emergency contact number (10-15 digits).")
+        return digits
+
 
 class AdminCustomerUpdate(BaseModel):
     full_name: str | None = Field(default=None, min_length=2, max_length=150)

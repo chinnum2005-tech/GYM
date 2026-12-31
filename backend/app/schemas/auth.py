@@ -58,6 +58,9 @@ class UserSummary(BaseModel):
     is_mobile_verified: bool
     is_email_verified: bool
     profile_completed: bool = False
+    permissions: list[str] = Field(default_factory=list)
+    has_active_membership: bool = False
+    access_stage: str = "PUBLIC"
     created_at: datetime
 
 

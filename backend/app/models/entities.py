@@ -23,15 +23,19 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
 from app.models.enums import (
     DiscountType,
+    MembershipRequestStatus,
     MembershipStatus,
     NotificationType,
     OtpPurpose,
+    PaymentConfirmationStatus,
+    PaymentLinkStatus,
     PaymentMethod,
     PaymentStatus,
     RefundStatus,
     RegistrationStatus,
     RegistrationType,
     RenewalPolicy,
+    StaffInvitationStatus,
     UserRole,
 )
 
@@ -252,13 +256,24 @@ class Membership(Base, TimestampMixin):
     plan_id: Mapped[UUID] = mapped_column(
         Uuid, ForeignKey("membership_plans.id", ondelete="RESTRICT"), nullable=False
     )
-    # Unique registration_id guarantees no duplicate memberships per registration
-    registration_id: Mapped[UUID] = mapped_column(
+    # Unique registration_id guarantees no duplicate memberships per legacy registration
+    registration_id: Mapped[UUID | None] = mapped_column(
         Uuid,
         ForeignKey("registrations.id", ondelete="RESTRICT"),
         unique=True,
-        nullable=False,
+        nullable=True,
     )
+    # Unique source_request_id guarantees no duplicate memberships per membership request
+    source_request_id: Mapped[UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("membership_requests.id", ondelete="RESTRICT"),
+        unique=True,
+        nullable=True,
+    )
+    activated_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     plan_name_snapshot: Mapped[str] = mapped_column(String(120), nullable=False)
     duration_days_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
     price_paid: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
@@ -278,9 +293,13 @@ class Membership(Base, TimestampMixin):
     suspended_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancelled_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    user: Mapped[User] = relationship()
+    user: Mapped[User] = relationship(foreign_keys=[user_id])
+    activated_by: Mapped[User | None] = relationship(foreign_keys=[activated_by_id])
     plan: Mapped[MembershipPlan] = relationship()
-    registration: Mapped[Registration] = relationship(back_populates="membership")
+    registration: Mapped["Registration | None"] = relationship(back_populates="membership")
+    source_request: Mapped["MembershipRequest | None"] = relationship(
+        foreign_keys=[source_request_id], back_populates="membership"
+    )
     history: Mapped[list["MembershipHistory"]] = relationship(
         back_populates="membership", order_by="desc(MembershipHistory.created_at)"
     )
@@ -302,8 +321,14 @@ class Payment(Base, TimestampMixin):
     idempotency_key: Mapped[str | None] = mapped_column(
         String(120), unique=True, nullable=True, index=True
     )
-    registration_id: Mapped[UUID] = mapped_column(
-        Uuid, ForeignKey("registrations.id", ondelete="RESTRICT"), nullable=False, index=True
+    registration_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("registrations.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    membership_request_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("membership_requests.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    payment_link_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("payment_links.id", ondelete="SET NULL"), nullable=True, index=True
     )
     user_id: Mapped[UUID] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
@@ -333,6 +358,14 @@ class Payment(Base, TimestampMixin):
     confirmed_by_id: Mapped[UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmation_status: Mapped[PaymentConfirmationStatus] = mapped_column(
+        SAEnum(PaymentConfirmationStatus, name="payment_confirmation_status", native_enum=False),
+        default=PaymentConfirmationStatus.NONE,
+        nullable=False,
+        index=True,
+    )
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     refund_amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), default=Decimal("0.00"), nullable=False
@@ -346,7 +379,11 @@ class Payment(Base, TimestampMixin):
     gateway_refund_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    registration: Mapped[Registration] = relationship(back_populates="payments")
+    registration: Mapped["Registration | None"] = relationship(back_populates="payments")
+    membership_request: Mapped["MembershipRequest | None"] = relationship(
+        foreign_keys=[membership_request_id], back_populates="payments"
+    )
+    payment_link: Mapped["PaymentLink | None"] = relationship(foreign_keys=[payment_link_id])
     user: Mapped[User] = relationship(foreign_keys=[user_id])
     confirmed_by: Mapped[User | None] = relationship(foreign_keys=[confirmed_by_id])
     transactions: Mapped[list["PaymentTransaction"]] = relationship(
@@ -541,3 +578,190 @@ class OtpCode(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
+
+# 17. roles
+class Role(Base):
+    __tablename__ = "roles"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+# 18. permissions
+class Permission(Base):
+    __tablename__ = "permissions"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    permission_key: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+# 19. staff_permissions
+class StaffPermission(Base):
+    __tablename__ = "staff_permissions"
+    __table_args__ = (
+        UniqueConstraint("staff_id", "permission_id", name="uq_staff_permission"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    staff_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    permission_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("permissions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    granted_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+    permission: Mapped[Permission] = relationship()
+    staff: Mapped[User] = relationship(foreign_keys=[staff_id])
+
+
+# 20. staff_invitations
+class StaffInvitation(Base, TimestampMixin):
+    __tablename__ = "staff_invitations"
+    __table_args__ = (Index("ix_staff_invitations_email_status", "email", "status"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    full_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    designation: Mapped[str] = mapped_column(String(100), default="Staff", nullable=False)
+    permission_keys: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    invitation_token_hash: Mapped[str] = mapped_column(
+        String(128), unique=True, nullable=False, index=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invited_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[StaffInvitationStatus] = mapped_column(
+        SAEnum(StaffInvitationStatus, name="staff_invitation_status", native_enum=False),
+        default=StaffInvitationStatus.PENDING,
+        nullable=False,
+        index=True,
+    )
+
+    invited_by: Mapped[User | None] = relationship(foreign_keys=[invited_by_id])
+
+
+# 21. membership_requests
+class MembershipRequest(Base, TimestampMixin):
+    __tablename__ = "membership_requests"
+    __table_args__ = (
+        CheckConstraint("final_amount >= 0", name="ck_mreq_final_amount_nonneg"),
+        Index("ix_mreq_customer_status", "customer_id", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    request_number: Mapped[str] = mapped_column(
+        String(40), unique=True, nullable=False, index=True
+    )
+    customer_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    plan_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("membership_plans.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    # Immutable snapshots captured at submission time
+    plan_name_snapshot: Mapped[str] = mapped_column(String(120), nullable=False)
+    duration_days_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
+    plan_price_snapshot: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    discount_snapshot: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), nullable=False
+    )
+    tax_rate_snapshot: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), default=Decimal("0.00"), nullable=False
+    )
+    tax_amount_snapshot: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), nullable=False
+    )
+    final_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    coupon_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("coupons.id", ondelete="SET NULL"), nullable=True
+    )
+    coupon_code_snapshot: Mapped[str | None] = mapped_column(String(50), nullable=True)
+
+    status: Mapped[MembershipRequestStatus] = mapped_column(
+        SAEnum(MembershipRequestStatus, name="membership_request_status", native_enum=False),
+        default=MembershipRequestStatus.PENDING_ADMIN_REVIEW,
+        nullable=False,
+        index=True,
+    )
+    assigned_staff_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reviewed_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    customer: Mapped[User] = relationship(foreign_keys=[customer_id])
+    plan: Mapped[MembershipPlan] = relationship()
+    coupon: Mapped[Coupon | None] = relationship()
+    assigned_staff: Mapped[User | None] = relationship(foreign_keys=[assigned_staff_id])
+    reviewed_by: Mapped[User | None] = relationship(foreign_keys=[reviewed_by_id])
+    payment_links: Mapped[list["PaymentLink"]] = relationship(
+        back_populates="membership_request", order_by="desc(PaymentLink.created_at)"
+    )
+    payments: Mapped[list["Payment"]] = relationship(
+        foreign_keys="Payment.membership_request_id", back_populates="membership_request"
+    )
+    membership: Mapped["Membership | None"] = relationship(
+        foreign_keys="Membership.source_request_id", back_populates="source_request", uselist=False
+    )
+
+
+# 22. payment_links
+class PaymentLink(Base, TimestampMixin):
+    __tablename__ = "payment_links"
+    __table_args__ = (
+        CheckConstraint("amount >= 0", name="ck_plink_amount_nonneg"),
+        Index("ix_plink_request_status", "membership_request_id", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    membership_request_id: Mapped[UUID] = mapped_column(
+        Uuid,
+        ForeignKey("membership_requests.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    gateway_link_id: Mapped[str | None] = mapped_column(
+        String(120), unique=True, nullable=True, index=True
+    )
+    payment_url: Mapped[str] = mapped_column(Text, nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="INR", nullable=False)
+    status: Mapped[PaymentLinkStatus] = mapped_column(
+        SAEnum(PaymentLinkStatus, name="payment_link_status", native_enum=False),
+        default=PaymentLinkStatus.CREATED,
+        nullable=False,
+        index=True,
+    )
+    created_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    membership_request: Mapped[MembershipRequest] = relationship(back_populates="payment_links")
+    created_by: Mapped[User | None] = relationship(foreign_keys=[created_by_id])

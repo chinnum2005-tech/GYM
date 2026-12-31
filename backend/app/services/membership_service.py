@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.events import event_broker
@@ -122,8 +123,18 @@ def activate_membership_for_registration(
         end_date=end_date,
         status=MembershipStatus.ACTIVE,
     )
-    db.add(membership)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(membership)
+            db.flush()
+    except IntegrityError:
+        # Concurrent activation created the membership first — return it idempotently
+        existing = db.scalar(
+            select(Membership).where(Membership.registration_id == registration.id)
+        )
+        if existing is not None:
+            return existing
+        raise
 
     registration.status = RegistrationStatus.COMPLETED
 

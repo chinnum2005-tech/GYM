@@ -4,8 +4,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import require_customer
-from app.models.entities import CustomerProfile, Membership, Payment, Registration, User
+from app.core.security import get_active_membership, require_active_member, require_customer
+from app.models.entities import CustomerProfile, Membership, Notification, Payment, Registration, User
+from app.models.enums import MembershipStatus
 from app.schemas.commerce import MembershipHistoryItem, MembershipResponse, PaymentResponse, RegistrationResponse
 from app.schemas.customer import (
     CompleteProfileRequest,
@@ -65,6 +66,7 @@ def serialize_membership(m: Membership, include_history: bool = False) -> Member
         customer_email=user.email if user else None,
         plan_id=m.plan_id,
         registration_id=m.registration_id,
+        source_request_id=m.source_request_id,
         plan_name_snapshot=m.plan_name_snapshot,
         duration_days_snapshot=m.duration_days_snapshot,
         price_paid=m.price_paid,
@@ -83,22 +85,33 @@ def serialize_membership(m: Membership, include_history: bool = False) -> Member
 
 def serialize_payment(p: Payment, instructions: str | None = None) -> PaymentResponse:
     reg = p.registration
+    mreq = p.membership_request
     conf_name = None
     if p.confirmed_by and p.confirmed_by.admin_profile:
         conf_name = p.confirmed_by.admin_profile.full_name
     elif p.confirmed_by:
         conf_name = p.confirmed_by.email
+    cust_user = mreq.customer if mreq else None
+    cust_name = (
+        reg.full_name
+        if reg
+        else (
+            cust_user.customer_profile.full_name
+            if (cust_user and cust_user.customer_profile)
+            else (cust_user.email if cust_user else None)
+        )
+    )
     return PaymentResponse(
         id=p.id,
         receipt_number=p.receipt_number,
         registration_id=p.registration_id,
-        registration_number=reg.registration_number if reg else None,
+        registration_number=reg.registration_number if reg else (mreq.request_number if mreq else None),
         user_id=p.user_id,
-        customer_name=reg.full_name if reg else None,
-        customer_phone=reg.phone if reg else None,
-        customer_email=reg.email if reg else None,
+        customer_name=cust_name,
+        customer_phone=reg.phone if reg else (cust_user.phone if cust_user else None),
+        customer_email=reg.email if reg else (cust_user.email if cust_user else None),
         membership_id=p.membership_id,
-        plan_name=reg.plan_name_snapshot if reg else None,
+        plan_name=reg.plan_name_snapshot if reg else (mreq.plan_name_snapshot if mreq else None),
         amount=p.amount,
         currency=p.currency,
         payment_method=p.payment_method,
@@ -209,3 +222,52 @@ def get_my_registrations(user: User = Depends(require_customer), db: Session = D
         .order_by(Registration.created_at.desc())
     ).all()
     return regs
+
+
+@router.get("/me/dashboard")
+def get_member_dashboard(
+    user: User = Depends(require_active_member),
+    db: Session = Depends(get_db),
+):
+    """Stage-B member-only endpoint: blocked (403) until membership is confirmed & active."""
+    sync_expired_memberships(db)
+    active = get_active_membership(db, user.id)
+    if active is None:
+        raise HTTPException(status_code=403, detail="Active membership required.")
+    recent_payments = db.scalars(
+        select(Payment).where(Payment.user_id == user.id).order_by(Payment.created_at.desc()).limit(5)
+    ).all()
+    notifs = db.scalars(
+        select(Notification).where(Notification.user_id == user.id).order_by(Notification.created_at.desc()).limit(6)
+    ).all()
+    return {
+        "membership": serialize_membership(active, include_history=True).model_dump(mode="json"),
+        "recent_payments": [serialize_payment(p).model_dump(mode="json") for p in recent_payments],
+        "notifications": [
+            {
+                "id": str(n.id),
+                "title": n.title,
+                "message": n.message,
+                "is_read": n.is_read,
+                "created_at": n.created_at.isoformat(),
+            }
+            for n in notifs
+        ],
+    }
+
+
+@router.get("/me/benefits")
+def get_member_benefits(
+    user: User = Depends(require_active_member),
+    db: Session = Depends(get_db),
+):
+    """Stage-B member-only endpoint returning active plan benefits."""
+    active = get_active_membership(db, user.id)
+    if active is None:
+        raise HTTPException(status_code=403, detail="Active membership required.")
+    return {
+        "membership_number": active.membership_number,
+        "plan_name": active.plan_name_snapshot,
+        "facilities": active.plan.facilities if active.plan else [],
+        "valid_until": active.end_date.isoformat(),
+    }

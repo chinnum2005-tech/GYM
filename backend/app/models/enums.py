@@ -24,6 +24,13 @@ class PaymentStatus(str, Enum):
     PARTIALLY_REFUNDED = "PARTIALLY_REFUNDED"
 
 
+class PaymentConfirmationStatus(str, Enum):
+    NONE = "NONE"
+    AWAITING_ADMIN_CONFIRMATION = "AWAITING_ADMIN_CONFIRMATION"
+    CONFIRMED = "CONFIRMED"
+    REJECTED = "REJECTED"
+
+
 class PaymentMethod(str, Enum):
     RAZORPAY = "RAZORPAY"
     CASH_AT_GYM = "CASH_AT_GYM"
@@ -40,6 +47,31 @@ class RegistrationStatus(str, Enum):
 class RegistrationType(str, Enum):
     NEW = "NEW"
     RENEWAL = "RENEWAL"
+
+
+class MembershipRequestStatus(str, Enum):
+    PENDING_ADMIN_REVIEW = "PENDING_ADMIN_REVIEW"
+    APPROVED = "APPROVED"
+    PAYMENT_LINK_SENT = "PAYMENT_LINK_SENT"
+    PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION = "PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION"
+    ACTIVATED = "ACTIVATED"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
+
+
+class PaymentLinkStatus(str, Enum):
+    CREATED = "CREATED"
+    SENT = "SENT"
+    PAID = "PAID"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
+
+
+class StaffInvitationStatus(str, Enum):
+    PENDING = "PENDING"
+    ACCEPTED = "ACCEPTED"
+    EXPIRED = "EXPIRED"
+    REVOKED = "REVOKED"
 
 
 class DiscountType(str, Enum):

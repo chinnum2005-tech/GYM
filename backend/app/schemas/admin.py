@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.models.enums import NotificationType, RenewalPolicy, UserRole
 
@@ -53,6 +53,31 @@ class GymSettingsUpdate(BaseModel):
     allow_coupon_stacking: bool | None = None
     currency_symbol: str | None = Field(default=None, max_length=8)
 
+    @field_validator("google_maps_embed_url")
+    @classmethod
+    def validate_maps_embed(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        s = v.strip()
+        allowed_prefixes = (
+            "https://www.google.com/maps/",
+            "https://maps.google.com/",
+            "https://www.google.co.in/maps/",
+        )
+        if not s.startswith(allowed_prefixes):
+            raise ValueError("Google Maps embed URL must be a valid https://www.google.com/maps/ URL.")
+        return s
+
+    @field_validator("website_url", "logo_url")
+    @classmethod
+    def validate_http_url(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        s = v.strip()
+        if not (s.startswith("https://") or s.startswith("http://")):
+            raise ValueError("URL must start with https:// or http://.")
+        return s
+
 
 class NotificationResponse(BaseModel):
     id: UUID
@@ -101,6 +126,7 @@ class StaffResponse(BaseModel):
     designation: str
     role: UserRole
     is_active: bool
+    permissions: list[str] = Field(default_factory=list)
     last_login_at: datetime | None = None
     created_at: datetime
 

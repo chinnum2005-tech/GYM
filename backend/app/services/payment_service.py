@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 from decimal import Decimal
@@ -7,6 +8,7 @@ from uuid import UUID
 import httpx
 from fastapi import HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -14,6 +16,7 @@ from app.core.events import event_broker
 from app.core.security import utcnow, verify_hmac_sha256
 from app.models.entities import (
     Payment,
+    PaymentLink,
     PaymentTransaction,
     Registration,
     User,
@@ -37,6 +40,14 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 RAZORPAY_API_BASE = "https://api.razorpay.com/v1"
+
+
+def _lock_payment(db: Session, payment_id: UUID) -> Payment | None:
+    """Lock the payment row for update on PostgreSQL (no-op fallback on SQLite)."""
+    stmt = select(Payment).where(Payment.id == payment_id)
+    if db.bind and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
 
 
 def _to_paise(amount: Decimal) -> int:
@@ -172,15 +183,19 @@ def verify_and_capture_razorpay_payment(
             detail="Razorpay credentials are not configured.",
         )
 
-    if payment.gateway_order_id != razorpay_order_id:
+    locked = _lock_payment(db, payment.id) or payment
+    if locked.gateway_order_id != razorpay_order_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Order ID mismatch.",
         )
 
-    # Idempotency: already verified & succeeded
-    if payment.status == PaymentStatus.SUCCESS and payment.membership_id is not None:
-        return payment
+    # Idempotency & terminal state protection: never revert refunded payments to SUCCESS
+    if locked.status in (PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED):
+        return locked
+    if locked.status == PaymentStatus.SUCCESS and locked.membership_id is not None:
+        return locked
+    payment = locked
 
     message = f"{razorpay_order_id}|{razorpay_payment_id}".encode("utf-8")
     if not verify_hmac_sha256(settings.RAZORPAY_KEY_SECRET, message, razorpay_signature):
@@ -194,22 +209,25 @@ def verify_and_capture_razorpay_payment(
                 raw_payload={"order_id": razorpay_order_id, "payment_id": razorpay_payment_id},
             )
         )
-        payment.status = PaymentStatus.FAILED
-        payment.failure_reason = "Invalid payment signature."
+        if payment.status not in (PaymentStatus.SUCCESS, PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED):
+            payment.status = PaymentStatus.FAILED
+            payment.failure_reason = "Invalid payment signature."
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Payment signature verification failed.",
         )
 
+    registration = db.get(Registration, payment.registration_id)
+    if registration is None:
+        raise HTTPException(status_code=404, detail="Associated registration not found.")
+    if registration.status == RegistrationStatus.CANCELLED:
+        raise HTTPException(status_code=400, detail="Cannot capture payment for a cancelled registration.")
+
     payment.gateway_payment_id = razorpay_payment_id
     payment.status = PaymentStatus.SUCCESS
     payment.paid_at = utcnow()
     payment.failure_reason = None
-
-    registration = db.get(Registration, payment.registration_id)
-    if registration is None:
-        raise HTTPException(status_code=404, detail="Associated registration not found.")
 
     membership = activate_membership_for_registration(
         db,
@@ -279,40 +297,81 @@ def process_razorpay_webhook(
         raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
 
     event_name = payload.get("event", "")
-    dedup_key = event_id or payload.get("account_id", "") + ":" + event_name + ":" + str(
-        payload.get("created_at", "")
-    )
+    # Deterministic fallback event ID if X-Razorpay-Event-Id header is omitted
+    dedup_key = event_id or ("sha256:" + hashlib.sha256(raw_body).hexdigest())
 
     # Deduplicate webhook event
-    if event_id:
-        existing_evt = db.scalar(
-            select(PaymentTransaction).where(PaymentTransaction.gateway_event_id == event_id)
-        )
-        if existing_evt is not None:
-            return {"status": "duplicate_ignored", "event_id": event_id}
-
-    entity = (
-        payload.get("payload", {})
-        .get("payment", {})
-        .get("entity", {})
+    existing_evt = db.scalar(
+        select(PaymentTransaction).where(PaymentTransaction.gateway_event_id == dedup_key)
     )
+    if existing_evt is not None:
+        return {"status": "duplicate_ignored", "event_id": dedup_key}
+
+    # Handle Razorpay Payment Link webhooks FIRST (controlled admin-approval workflow)
+    if event_name == "payment_link.paid":
+        plink_entity = payload.get("payload", {}).get("payment_link", {}).get("entity", {})
+        pay_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
+        gw_link_id = plink_entity.get("id")
+        gw_pay_id = pay_entity.get("id") or f"plink:{gw_link_id}"
+        captured_paise = pay_entity.get("amount") or plink_entity.get("amount_paid")
+        if gw_link_id:
+            pl = db.scalar(select(PaymentLink).where(PaymentLink.gateway_link_id == gw_link_id))
+            if pl is not None:
+                from app.services.membership_request_service import record_verified_payment_for_request_link
+
+                return record_verified_payment_for_request_link(
+                    db,
+                    pl=pl,
+                    gateway_payment_id=gw_pay_id,
+                    captured_amount_paise=captured_paise,
+                    raw_payload=payload,
+                    dedup_key=dedup_key,
+                )
+        return {"status": "ignored", "reason": "payment_link_not_found"}
+
+    entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
+    refund_entity = payload.get("payload", {}).get("refund", {}).get("entity", {})
     order_id = entity.get("order_id")
-    payment_id_rzp = entity.get("id")
+    payment_id_rzp = entity.get("id") or refund_entity.get("payment_id")
 
-    if not order_id:
-        return {"status": "ignored", "reason": "no_order_id", "event": event_name}
+    stmt = None
+    if order_id:
+        stmt = select(Payment).where(Payment.gateway_order_id == order_id)
+    elif payment_id_rzp:
+        stmt = select(Payment).where(Payment.gateway_payment_id == payment_id_rzp)
+    if stmt is None:
+        return {"status": "ignored", "reason": "no_order_or_payment_id", "event": event_name}
 
-    payment = db.scalar(select(Payment).where(Payment.gateway_order_id == order_id))
+    if db.bind and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    payment = db.scalar(stmt)
     if payment is None:
         return {"status": "ignored", "reason": "payment_not_found", "order_id": order_id}
 
     if event_name in ("payment.captured", "order.paid"):
-        if payment.status != PaymentStatus.SUCCESS:
-            payment.status = PaymentStatus.SUCCESS
-            payment.gateway_payment_id = payment_id_rzp or payment.gateway_payment_id
-            payment.paid_at = payment.paid_at or utcnow()
+        # Verify webhook captured amount matches our stored order amount when present
+        captured_paise = entity.get("amount")
+        expected_paise = _to_paise(payment.amount)
+        if captured_paise is not None and int(captured_paise) != expected_paise:
+            logger.error(
+                "Webhook amount mismatch for %s: got %s expected %s",
+                payment.receipt_number,
+                captured_paise,
+                expected_paise,
+            )
+            return {"status": "rejected", "reason": "amount_mismatch"}
+
+        # Never revert refunded or partially refunded payments back to SUCCESS
+        if payment.status not in (
+            PaymentStatus.SUCCESS,
+            PaymentStatus.REFUNDED,
+            PaymentStatus.PARTIALLY_REFUNDED,
+        ):
             reg = db.get(Registration, payment.registration_id)
-            if reg is not None:
+            if reg is not None and reg.status != RegistrationStatus.CANCELLED:
+                payment.status = PaymentStatus.SUCCESS
+                payment.gateway_payment_id = payment_id_rzp or payment.gateway_payment_id
+                payment.paid_at = payment.paid_at or utcnow()
                 membership = activate_membership_for_registration(
                     db,
                     registration=reg,
@@ -321,30 +380,38 @@ def process_razorpay_webhook(
                 )
                 payment.membership_id = membership.id
 
-        db.add(
-            PaymentTransaction(
-                payment_id=payment.id,
-                event_type=f"WEBHOOK:{event_name}",
-                gateway_event_id=event_id or None,
-                gateway_payment_id=payment_id_rzp,
-                status=PaymentStatus.SUCCESS.value,
-                amount=payment.amount,
-                raw_payload=payload,
+        try:
+            db.add(
+                PaymentTransaction(
+                    payment_id=payment.id,
+                    event_type=f"WEBHOOK:{event_name}",
+                    gateway_event_id=dedup_key,
+                    gateway_payment_id=payment_id_rzp,
+                    status=payment.status.value,
+                    amount=payment.amount,
+                    raw_payload=payload,
+                )
             )
-        )
-        db.commit()
-        event_broker.publish("payment_updated", {"payment_id": str(payment.id), "status": "SUCCESS"})
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return {"status": "duplicate_ignored", "event_id": dedup_key}
+        event_broker.publish("payment_updated", {"payment_id": str(payment.id), "status": payment.status.value})
         return {"status": "processed", "event": event_name}
 
     if event_name == "payment.failed":
-        if payment.status not in (PaymentStatus.SUCCESS, PaymentStatus.REFUNDED):
+        if payment.status not in (
+            PaymentStatus.SUCCESS,
+            PaymentStatus.REFUNDED,
+            PaymentStatus.PARTIALLY_REFUNDED,
+        ):
             payment.status = PaymentStatus.FAILED
             payment.failure_reason = entity.get("error_description") or "Payment failed at gateway."
         db.add(
             PaymentTransaction(
                 payment_id=payment.id,
                 event_type="WEBHOOK:payment.failed",
-                gateway_event_id=event_id or None,
+                gateway_event_id=dedup_key,
                 gateway_payment_id=payment_id_rzp,
                 status=PaymentStatus.FAILED.value,
                 amount=payment.amount,
@@ -352,7 +419,36 @@ def process_razorpay_webhook(
             )
         )
         db.commit()
-        event_broker.publish("payment_updated", {"payment_id": str(payment.id), "status": "FAILED"})
+        event_broker.publish("payment_updated", {"payment_id": str(payment.id), "status": payment.status.value})
+        return {"status": "processed", "event": event_name}
+
+    if event_name in ("refund.processed", "refund.created") and refund_entity:
+        refund_paise = refund_entity.get("amount")
+        refund_amt = money(Decimal(str(refund_paise)) / Decimal("100")) if refund_paise is not None else Decimal("0.00")
+        rzp_refund_id = refund_entity.get("id")
+        if rzp_refund_id and payment.gateway_refund_id != rzp_refund_id and refund_amt > 0:
+            new_total = min(money(payment.amount), money(payment.refund_amount + refund_amt))
+            payment.refund_amount = new_total
+            payment.gateway_refund_id = rzp_refund_id
+            payment.refund_status = RefundStatus.PROCESSED
+            payment.status = (
+                PaymentStatus.REFUNDED
+                if new_total >= money(payment.amount)
+                else PaymentStatus.PARTIALLY_REFUNDED
+            )
+        db.add(
+            PaymentTransaction(
+                payment_id=payment.id,
+                event_type=f"WEBHOOK:{event_name}",
+                gateway_event_id=dedup_key,
+                gateway_payment_id=payment_id_rzp,
+                status=payment.status.value,
+                amount=refund_amt,
+                raw_payload=payload,
+            )
+        )
+        db.commit()
+        event_broker.publish("payment_updated", {"payment_id": str(payment.id), "status": payment.status.value})
         return {"status": "processed", "event": event_name}
 
     return {"status": "acknowledged", "event": event_name, "dedup": dedup_key}
@@ -445,16 +541,26 @@ def confirm_offline_payment(
     internal_notes: str | None = None,
     ip_address: str | None = None,
 ) -> Payment:
+    payment = _lock_payment(db, payment.id) or payment
     if payment.payment_method not in (PaymentMethod.CASH_AT_GYM, PaymentMethod.UPI_AT_GYM):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only offline payments can be manually confirmed.",
         )
 
-    if payment.status == PaymentStatus.SUCCESS:
+    if payment.status != PaymentStatus.PENDING:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This payment is already confirmed.",
+            detail=f"Only PENDING offline payments can be confirmed (current status: {payment.status.value}).",
+        )
+
+    registration = db.get(Registration, payment.registration_id)
+    if registration is None:
+        raise HTTPException(status_code=404, detail="Registration not found.")
+    if registration.status == RegistrationStatus.CANCELLED:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot confirm payment for a cancelled registration.",
         )
 
     prev = {
@@ -468,10 +574,6 @@ def confirm_offline_payment(
         payment.internal_notes = internal_notes.strip()
     payment.confirmed_by_id = actor.id
     payment.paid_at = utcnow()
-
-    registration = db.get(Registration, payment.registration_id)
-    if registration is None:
-        raise HTTPException(status_code=404, detail="Registration not found.")
 
     membership = activate_membership_for_registration(
         db,
@@ -540,6 +642,7 @@ def initiate_refund(
     amount: Decimal | None = None,
     ip_address: str | None = None,
 ) -> Payment:
+    payment = _lock_payment(db, payment.id) or payment
     if payment.status not in (PaymentStatus.SUCCESS, PaymentStatus.PARTIALLY_REFUNDED):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

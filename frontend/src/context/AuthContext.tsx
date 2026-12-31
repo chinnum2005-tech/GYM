@@ -10,6 +10,8 @@ interface AuthContextValue {
   isCustomer: boolean
   isAdminOrStaff: boolean
   isOwner: boolean
+  hasActiveMembership: boolean
+  hasPermission: (key: string) => boolean
   login: (identifier: string, password: string, portal?: 'customer' | 'admin') => Promise<UserSummary>
   register: (payload: { full_name: string; email: string; phone: string; password: string }) => Promise<UserSummary>
   logout: () => Promise<void>
@@ -86,6 +88,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isCustomer: user?.role === 'CUSTOMER',
         isAdminOrStaff: user?.role === 'OWNER' || user?.role === 'STAFF',
         isOwner: user?.role === 'OWNER',
+        hasActiveMembership: !!user?.has_active_membership,
+        hasPermission: (key: string) =>
+          user?.role === 'OWNER' || (user?.permissions || []).includes(key),
         login,
         register,
         logout,

@@ -15,8 +15,18 @@ from app.api.v1.plans import serialize_plan
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.events import event_broker
+from app.core.permissions import ALL_PERMISSION_KEYS, PERMISSION_DEFINITIONS
 from app.core.rate_limit import client_ip
-from app.core.security import hash_password, require_owner, require_staff_or_owner
+from app.core.security import (
+    get_user_permissions,
+    hash_password,
+    hash_token,
+    generate_secure_token,
+    require_owner,
+    require_permission,
+    require_staff_or_owner,
+    utcnow,
+)
 from app.models.entities import (
     AdminProfile,
     AuditLog,
@@ -25,18 +35,33 @@ from app.models.entities import (
     Membership,
     MembershipHistory,
     MembershipPlan,
+    MembershipRequest,
     Payment,
+    Permission,
+    RefreshToken,
     Registration,
+    StaffInvitation,
+    StaffPermission,
     User,
 )
 from app.models.enums import (
+    MembershipRequestStatus,
     MembershipStatus,
     NotificationType,
+    PaymentConfirmationStatus,
     PaymentMethod,
     PaymentStatus,
     RegistrationStatus,
+    StaffInvitationStatus,
     UserRole,
 )
+from app.schemas.requests import (
+    PermissionItemResponse,
+    StaffInvitationCreateRequest,
+    StaffInvitationResponse,
+    StaffPermissionsUpdateRequest,
+)
+from app.services.notification_service import create_notification, send_email_sync
 from app.schemas.admin import (
     AuditLogResponse,
     GymSettingsPublic,
@@ -79,6 +104,25 @@ settings = get_settings()
 def _slugify(name: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     return base or "plan"
+
+
+def _parse_enum(enum_cls, raw_value: str, label: str):
+    try:
+        return enum_cls(raw_value.strip().upper())
+    except ValueError as exc:
+        valid = ", ".join(e.value for e in enum_cls)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {label} filter '{raw_value}'. Allowed values: {valid}.",
+        ) from exc
+
+
+def _csv_safe(value: object) -> str:
+    """Prevent spreadsheet formula injection in exported CSV cells."""
+    s = "" if value is None else str(value)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
 
 
 def _serialize_coupon(c: Coupon) -> CouponResponse:
@@ -146,7 +190,7 @@ def _serialize_customer_row(u: User, db: Session) -> dict:
 # ---------------------------------------------------------------------------
 @router.get("/dashboard")
 def get_dashboard(
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("view_dashboard")),
     db: Session = Depends(get_db),
 ):
     sync_expired_memberships(db)
@@ -183,6 +227,29 @@ def get_dashboard(
     ) or 0
     pending_payments = db.scalar(
         select(func.count(Payment.id)).where(Payment.status == PaymentStatus.PENDING)
+    ) or 0
+
+    new_membership_requests = db.scalar(
+        select(func.count(MembershipRequest.id)).where(
+            MembershipRequest.status == MembershipRequestStatus.PENDING_ADMIN_REVIEW
+        )
+    ) or 0
+    approved_awaiting_payment = db.scalar(
+        select(func.count(MembershipRequest.id)).where(
+            MembershipRequest.status.in_(
+                [MembershipRequestStatus.APPROVED, MembershipRequestStatus.PAYMENT_LINK_SENT]
+            )
+        )
+    ) or 0
+    payments_awaiting_confirmation = db.scalar(
+        select(func.count(MembershipRequest.id)).where(
+            MembershipRequest.status == MembershipRequestStatus.PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION
+        )
+    ) or 0
+    pending_staff_invitations = db.scalar(
+        select(func.count(StaffInvitation.id)).where(
+            StaffInvitation.status == StaffInvitationStatus.PENDING
+        )
     ) or 0
 
     successful_payments = db.scalars(
@@ -255,6 +322,11 @@ def get_dashboard(
             "expired_memberships": expired_memberships,
             "pending_registrations": pending_registrations,
             "pending_payments": pending_payments,
+            "new_membership_requests": new_membership_requests,
+            "requests_awaiting_approval": new_membership_requests,
+            "approved_awaiting_payment": approved_awaiting_payment,
+            "payments_awaiting_confirmation": payments_awaiting_confirmation,
+            "pending_staff_invitations": pending_staff_invitations,
             "total_revenue": float(money(total_revenue)),
             "monthly_revenue": float(money(monthly_revenue)),
             "new_customers_this_month": new_customers_month,
@@ -302,7 +374,7 @@ def list_customers(
     date_to: date | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=200),
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("view_customers")),
     db: Session = Depends(get_db),
 ):
     sync_expired_memberships(db)
@@ -346,7 +418,7 @@ def list_customers(
 @router.get("/customers/{customer_id}")
 def get_customer_detail(
     customer_id: UUID,
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("view_customers")),
     db: Session = Depends(get_db),
 ):
     u = db.get(User, customer_id)
@@ -374,7 +446,7 @@ def update_customer(
     customer_id: UUID,
     payload: AdminCustomerUpdate,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_customers")),
     db: Session = Depends(get_db),
 ):
     u = db.get(User, customer_id)
@@ -427,7 +499,7 @@ def update_customer(
 @router.get("/plans", response_model=list[PlanResponse])
 def admin_list_plans(
     include_archived: bool = Query(default=True),
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("view_membership_plans")),
     db: Session = Depends(get_db),
 ):
     stmt = select(MembershipPlan)
@@ -441,7 +513,7 @@ def admin_list_plans(
 def admin_create_plan(
     payload: PlanCreate,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_membership_plans")),
     db: Session = Depends(get_db),
 ):
     slug = _slugify(payload.name)
@@ -490,7 +562,7 @@ def admin_update_plan(
     plan_id: UUID,
     payload: PlanUpdate,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_membership_plans")),
     db: Session = Depends(get_db),
 ):
     plan = db.get(MembershipPlan, plan_id)
@@ -549,7 +621,7 @@ def admin_patch_plan_status(
     plan_id: UUID,
     payload: PlanStatusPatch,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_membership_plans")),
     db: Session = Depends(get_db),
 ):
     plan = db.get(MembershipPlan, plan_id)
@@ -584,7 +656,7 @@ def admin_patch_plan_status(
 # ---------------------------------------------------------------------------
 @router.get("/coupons", response_model=list[CouponResponse])
 def admin_list_coupons(
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("manage_discounts")),
     db: Session = Depends(get_db),
 ):
     coupons = db.scalars(select(Coupon).order_by(Coupon.created_at.desc())).all()
@@ -595,7 +667,7 @@ def admin_list_coupons(
 def admin_create_coupon(
     payload: CouponCreate,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_discounts")),
     db: Session = Depends(get_db),
 ):
     code = payload.code.strip().upper() if payload.code else None
@@ -640,7 +712,7 @@ def admin_update_coupon(
     coupon_id: UUID,
     payload: CouponUpdate,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_discounts")),
     db: Session = Depends(get_db),
 ):
     coupon = db.get(Coupon, coupon_id)
@@ -665,6 +737,11 @@ def admin_update_coupon(
         else:
             setattr(coupon, k, v)
 
+    if ensure_utc(coupon.end_date) <= ensure_utc(coupon.start_date):
+        raise HTTPException(status_code=400, detail="Coupon end date must be after start date.")
+    if coupon.discount_type.value == "PERCENTAGE" and money(coupon.discount_value) > Decimal("100.00"):
+        raise HTTPException(status_code=400, detail="Percentage discount cannot exceed 100%.")
+
     record_audit_log(
         db,
         actor=actor,
@@ -688,12 +765,12 @@ def admin_update_coupon(
 def admin_list_registrations(
     status_filter: str | None = Query(default=None, alias="status"),
     search: str | None = Query(default=None),
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("view_membership_requests")),
     db: Session = Depends(get_db),
 ):
     stmt = select(Registration)
     if status_filter and status_filter.upper() != "ALL":
-        stmt = stmt.where(Registration.status == RegistrationStatus(status_filter.upper()))
+        stmt = stmt.where(Registration.status == _parse_enum(RegistrationStatus, status_filter, "status"))
     if search and search.strip():
         like = f"%{search.strip()}%"
         stmt = stmt.where(
@@ -714,10 +791,15 @@ def admin_list_payments(
     search: str | None = Query(default=None),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("view_payments")),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Payment).join(Registration, Registration.id == Payment.registration_id)
+    stmt = (
+        select(Payment)
+        .outerjoin(Registration, Registration.id == Payment.registration_id)
+        .outerjoin(MembershipRequest, MembershipRequest.id == Payment.membership_request_id)
+        .outerjoin(User, User.id == Payment.user_id)
+    )
     if status_filter and status_filter.upper() != "ALL":
         sf = status_filter.upper()
         if sf == "REFUNDS":
@@ -725,7 +807,7 @@ def admin_list_payments(
                 Payment.status.in_([PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED])
             )
         else:
-            stmt = stmt.where(Payment.status == PaymentStatus(sf))
+            stmt = stmt.where(Payment.status == _parse_enum(PaymentStatus, sf, "status"))
     if method_filter and method_filter.upper() != "ALL":
         mf = method_filter.upper()
         if mf == "ONLINE":
@@ -733,7 +815,7 @@ def admin_list_payments(
         elif mf == "OFFLINE":
             stmt = stmt.where(Payment.payment_method.in_([PaymentMethod.CASH_AT_GYM, PaymentMethod.UPI_AT_GYM]))
         else:
-            stmt = stmt.where(Payment.payment_method == PaymentMethod(mf))
+            stmt = stmt.where(Payment.payment_method == _parse_enum(PaymentMethod, mf, "method"))
     if search and search.strip():
         like = f"%{search.strip()}%"
         stmt = stmt.where(
@@ -744,6 +826,9 @@ def admin_list_payments(
                 Registration.full_name.ilike(like),
                 Registration.phone.ilike(like),
                 Registration.registration_number.ilike(like),
+                MembershipRequest.request_number.ilike(like),
+                User.email.ilike(like),
+                User.phone.ilike(like),
             )
         )
     if date_from:
@@ -760,7 +845,7 @@ def admin_confirm_offline(
     payment_id: UUID,
     payload: ConfirmOfflinePaymentRequest,
     request: Request,
-    actor: User = Depends(require_staff_or_owner),
+    actor: User = Depends(require_permission("confirm_payments")),
     db: Session = Depends(get_db),
 ):
     payment = db.get(Payment, payment_id)
@@ -806,7 +891,7 @@ def admin_refund_payment(
 def admin_list_memberships(
     status_filter: str | None = Query(default=None, alias="status"),
     search: str | None = Query(default=None),
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("manage_memberships")),
     db: Session = Depends(get_db),
 ):
     sync_expired_memberships(db)
@@ -814,7 +899,7 @@ def admin_list_memberships(
         CustomerProfile, CustomerProfile.user_id == User.id, isouter=True
     )
     if status_filter and status_filter.upper() != "ALL":
-        stmt = stmt.where(Membership.status == MembershipStatus(status_filter.upper()))
+        stmt = stmt.where(Membership.status == _parse_enum(MembershipStatus, status_filter, "status"))
     if search and search.strip():
         like = f"%{search.strip()}%"
         stmt = stmt.where(
@@ -891,7 +976,7 @@ def suspend_membership(
     membership_id: UUID,
     payload: MembershipActionRequest,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_memberships")),
     db: Session = Depends(get_db),
 ):
     return _change_membership_status(
@@ -910,7 +995,7 @@ def reactivate_membership(
     membership_id: UUID,
     payload: MembershipActionRequest,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_memberships")),
     db: Session = Depends(get_db),
 ):
     m = db.get(Membership, membership_id)
@@ -936,7 +1021,7 @@ def cancel_membership(
     membership_id: UUID,
     payload: MembershipActionRequest,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_memberships")),
     db: Session = Depends(get_db),
 ):
     return _change_membership_status(
@@ -1013,7 +1098,11 @@ def _query_report_data(db: Session, date_from: date | None, date_to: date | None
         day_k = ensure_utc(p.paid_at or p.created_at).strftime("%Y-%m-%d")
         by_day[day_k] += net
         by_method[p.payment_method.value] += net
-        pname = p.registration.plan_name_snapshot if p.registration else "Unknown"
+        pname = (
+            p.registration.plan_name_snapshot
+            if p.registration
+            else (p.membership_request.plan_name_snapshot if p.membership_request else "Unknown")
+        )
         by_plan[pname]["count"] += 1
         by_plan[pname]["revenue"] += net
 
@@ -1041,7 +1130,7 @@ def _query_report_data(db: Session, date_from: date | None, date_to: date | None
 def get_revenue_report(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
-    _actor: User = Depends(require_staff_or_owner),
+    _actor: User = Depends(require_permission("view_reports")),
     db: Session = Depends(get_db),
 ):
     data = _query_report_data(db, date_from, date_to)
@@ -1066,7 +1155,7 @@ def get_revenue_report(
 def export_report_csv(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
-    _actor: User = Depends(require_owner),
+    _actor: User = Depends(require_permission("export_reports")),
     db: Session = Depends(get_db),
 ):
     data = _query_report_data(db, date_from, date_to)
@@ -1075,17 +1164,19 @@ def export_report_csv(
     writer.writerow(["Date", "Receipt", "Registration", "Customer", "Phone", "Plan", "Method", "Status", "Amount (INR)", "Refunded (INR)"])
     for p in data["payments"]:
         r = p.registration
+        mr = p.membership_request
+        cust = mr.customer if mr else None
         writer.writerow([
-            ensure_utc(p.paid_at or p.created_at).strftime("%Y-%m-%d %H:%M"),
-            p.receipt_number,
-            r.registration_number if r else "",
-            r.full_name if r else "",
-            r.phone if r else "",
-            r.plan_name_snapshot if r else "",
-            p.payment_method.value,
-            p.status.value,
-            str(money(p.amount)),
-            str(money(p.refund_amount)),
+            _csv_safe(ensure_utc(p.paid_at or p.created_at).strftime("%Y-%m-%d %H:%M")),
+            _csv_safe(p.receipt_number),
+            _csv_safe(r.registration_number if r else (mr.request_number if mr else "")),
+            _csv_safe(r.full_name if r else (cust.customer_profile.full_name if (cust and cust.customer_profile) else (cust.email if cust else ""))),
+            _csv_safe(r.phone if r else (cust.phone if cust else "")),
+            _csv_safe(r.plan_name_snapshot if r else (mr.plan_name_snapshot if mr else "")),
+            _csv_safe(p.payment_method.value),
+            _csv_safe(p.status.value),
+            _csv_safe(str(money(p.amount))),
+            _csv_safe(str(money(p.refund_amount))),
         ])
     return Response(
         content=out.getvalue(),
@@ -1098,7 +1189,7 @@ def export_report_csv(
 def export_report_pdf(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
-    _actor: User = Depends(require_owner),
+    _actor: User = Depends(require_permission("export_reports")),
     db: Session = Depends(get_db),
 ):
     data = _query_report_data(db, date_from, date_to)
@@ -1119,7 +1210,15 @@ def export_report_pdf(
             (
                 ensure_utc(p.paid_at or p.created_at).strftime("%d %b %y"),
                 p.receipt_number,
-                p.registration.full_name if p.registration else "-",
+                (
+                    p.registration.full_name
+                    if p.registration
+                    else (
+                        p.membership_request.customer.customer_profile.full_name
+                        if (p.membership_request and p.membership_request.customer and p.membership_request.customer.customer_profile)
+                        else (p.membership_request.customer.email if (p.membership_request and p.membership_request.customer) else "-")
+                    )
+                ),
                 p.payment_method.value.replace("_", " "),
                 f"{money(p.amount) - money(p.refund_amount):,.2f}",
             )
@@ -1140,13 +1239,18 @@ def export_report_pdf(
 def admin_send_notification(
     payload: SendNotificationRequest,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("send_notifications")),
     db: Session = Depends(get_db),
 ):
     audience = payload.audience.upper()
     now = datetime.now(timezone.utc)
 
-    if audience == "SPECIFIC_USERS" and payload.user_ids:
+    if audience == "SPECIFIC_USERS":
+        if not payload.user_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="Select at least one recipient when audience is SPECIFIC_USERS.",
+            )
         recipients = db.scalars(select(User).where(User.id.in_(payload.user_ids))).all()
     elif audience == "ACTIVE_MEMBERS":
         ids = db.scalars(
@@ -1163,8 +1267,13 @@ def admin_send_notification(
             ).distinct()
         ).all()
         recipients = db.scalars(select(User).where(User.id.in_(ids))).all() if ids else []
-    else:
+    elif audience == "ALL_CUSTOMERS":
         recipients = db.scalars(select(User).where(User.role == UserRole.CUSTOMER, User.is_active.is_(True))).all()
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid audience. Must be ALL_CUSTOMERS, ACTIVE_MEMBERS, EXPIRING_SOON, or SPECIFIC_USERS.",
+        )
 
     for u in recipients:
         create_notification(
@@ -1189,11 +1298,70 @@ def admin_send_notification(
 
 
 # ---------------------------------------------------------------------------
-# 9. Staff & Permissions (Owner only)
+# 9. Staff, Invitations & Granular Permissions (OWNER Authority)
 # ---------------------------------------------------------------------------
+def _serialize_invitation(inv: StaffInvitation, db: Session, dev_url: str | None = None) -> StaffInvitationResponse:
+    invited_by = db.get(User, inv.invited_by_id) if inv.invited_by_id else None
+    return StaffInvitationResponse(
+        id=inv.id,
+        email=inv.email,
+        phone=inv.phone,
+        full_name=inv.full_name,
+        designation=inv.designation,
+        permission_keys=list(inv.permission_keys or []),
+        status=inv.status,
+        invited_by_email=invited_by.email if invited_by else None,
+        expires_at=inv.expires_at,
+        accepted_at=inv.accepted_at,
+        created_at=inv.created_at,
+        dev_invite_url=dev_url,
+    )
+
+
+def _sync_staff_permissions(db: Session, staff: User, permission_keys: list[str], actor: User) -> list[str]:
+    clean_keys = sorted({k.strip() for k in permission_keys if k in ALL_PERMISSION_KEYS})
+    existing = db.scalars(select(StaffPermission).where(StaffPermission.staff_id == staff.id)).all()
+    for row in existing:
+        db.delete(row)
+    db.flush()
+    if clean_keys:
+        perms = db.scalars(select(Permission).where(Permission.permission_key.in_(clean_keys))).all()
+        for perm in perms:
+            db.add(
+                StaffPermission(
+                    staff_id=staff.id,
+                    permission_id=perm.id,
+                    granted_by_id=actor.id,
+                )
+            )
+    if staff.admin_profile:
+        staff.admin_profile.permissions = {"granted_keys": clean_keys}
+    db.flush()
+    return clean_keys
+
+
+def _revoke_all_user_sessions(db: Session, user_id: UUID) -> None:
+    tokens = db.scalars(
+        select(RefreshToken).where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
+    ).all()
+    now = utcnow()
+    for t in tokens:
+        t.revoked_at = now
+
+
+@router.get("/permissions", response_model=list[PermissionItemResponse])
+def admin_list_permissions(
+    _actor: User = Depends(require_permission("manage_staff")),
+):
+    return [
+        PermissionItemResponse(key=k, label=lbl, description=desc)
+        for k, lbl, desc in PERMISSION_DEFINITIONS
+    ]
+
+
 @router.get("/staff", response_model=list[StaffResponse])
 def admin_list_staff(
-    _actor: User = Depends(require_owner),
+    _actor: User = Depends(require_permission("manage_staff")),
     db: Session = Depends(get_db),
 ):
     users = db.scalars(
@@ -1210,11 +1378,160 @@ def admin_list_staff(
             designation=u.admin_profile.designation if u.admin_profile else u.role.value,
             role=u.role,
             is_active=u.is_active,
+            permissions=get_user_permissions(db, u),
             last_login_at=u.last_login_at,
             created_at=u.created_at,
         )
         for u in users
     ]
+
+
+@router.get("/staff/invitations", response_model=list[StaffInvitationResponse])
+def admin_list_staff_invitations(
+    _actor: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+):
+    now = utcnow()
+    invs = db.scalars(select(StaffInvitation).order_by(StaffInvitation.created_at.desc())).all()
+    changed = False
+    for inv in invs:
+        exp = inv.expires_at if inv.expires_at.tzinfo else inv.expires_at.replace(tzinfo=now.tzinfo)
+        if inv.status == StaffInvitationStatus.PENDING and exp < now:
+            inv.status = StaffInvitationStatus.EXPIRED
+            changed = True
+    if changed:
+        db.commit()
+    return [_serialize_invitation(inv, db) for inv in invs]
+
+
+@router.post("/staff/invitations", response_model=StaffInvitationResponse, status_code=status.HTTP_201_CREATED)
+def admin_invite_staff(
+    payload: StaffInvitationCreateRequest,
+    request: Request,
+    actor: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+):
+    email = payload.email.lower().strip()
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    # Revoke any prior pending invitation for the same email
+    prior = db.scalars(
+        select(StaffInvitation).where(
+            StaffInvitation.email == email,
+            StaffInvitation.status == StaffInvitationStatus.PENDING,
+        )
+    ).all()
+    for p in prior:
+        p.status = StaffInvitationStatus.REVOKED
+
+    clean_keys = sorted({k for k in payload.permission_keys if k in ALL_PERMISSION_KEYS})
+    raw_token = generate_secure_token(32)
+    inv = StaffInvitation(
+        email=email,
+        phone=payload.phone,
+        full_name=payload.full_name.strip(),
+        designation=payload.designation.strip(),
+        permission_keys=clean_keys,
+        invitation_token_hash=hash_token(raw_token),
+        expires_at=utcnow() + timedelta(hours=payload.expires_hours),
+        invited_by_id=actor.id,
+        status=StaffInvitationStatus.PENDING,
+    )
+    db.add(inv)
+    db.flush()
+
+    invite_url = f"{settings.FRONTEND_BASE_URL.rstrip('/')}/staff/accept-invite?token={raw_token}"
+    send_email_sync(
+        email,
+        f"You're invited to join {settings.APP_NAME} Admin Console",
+        (
+            f"Hi {inv.full_name},\n\n"
+            f"You have been invited as {inv.designation} at {settings.APP_NAME}.\n"
+            f"Accept your single-use invitation within {payload.expires_hours} hours to set your password:\n"
+            f"{invite_url}\n\n"
+            f"If you did not expect this invitation, you may ignore this email."
+        ),
+    )
+
+    record_audit_log(
+        db,
+        actor=actor,
+        action="INVITE_STAFF",
+        entity_type="StaffInvitation",
+        entity_id=inv.id,
+        new_value={"email": email, "designation": inv.designation, "permissions": clean_keys},
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    db.refresh(inv)
+    event_broker.publish("staff_updated", {"invitation_id": str(inv.id)})
+    dev_url = invite_url if settings.ENVIRONMENT.lower() == "development" else None
+    return _serialize_invitation(inv, db, dev_url=dev_url)
+
+
+@router.post("/staff/invitations/{invitation_id}/revoke", response_model=StaffInvitationResponse)
+def admin_revoke_staff_invitation(
+    invitation_id: UUID,
+    request: Request,
+    actor: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+):
+    inv = db.get(StaffInvitation, invitation_id)
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    if inv.status != StaffInvitationStatus.PENDING:
+        raise HTTPException(status_code=400, detail="Only pending invitations can be revoked.")
+    inv.status = StaffInvitationStatus.REVOKED
+    record_audit_log(
+        db,
+        actor=actor,
+        action="REVOKE_STAFF_INVITATION",
+        entity_type="StaffInvitation",
+        entity_id=inv.id,
+        new_value={"email": inv.email},
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    db.refresh(inv)
+    return _serialize_invitation(inv, db)
+
+
+@router.post("/staff/invitations/{invitation_id}/resend", response_model=StaffInvitationResponse)
+def admin_resend_staff_invitation(
+    invitation_id: UUID,
+    request: Request,
+    actor: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+):
+    inv = db.get(StaffInvitation, invitation_id)
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    if inv.status == StaffInvitationStatus.ACCEPTED:
+        raise HTTPException(status_code=400, detail="Invitation was already accepted.")
+    raw_token = generate_secure_token(32)
+    inv.invitation_token_hash = hash_token(raw_token)
+    inv.expires_at = utcnow() + timedelta(hours=48)
+    inv.status = StaffInvitationStatus.PENDING
+    invite_url = f"{settings.FRONTEND_BASE_URL.rstrip('/')}/staff/accept-invite?token={raw_token}"
+    send_email_sync(
+        inv.email,
+        f"Reminder: Join {settings.APP_NAME} Admin Console",
+        f"Hi {inv.full_name},\n\nUse this refreshed single-use link to set your password (valid 48 hours):\n{invite_url}",
+    )
+    record_audit_log(
+        db,
+        actor=actor,
+        action="RESEND_STAFF_INVITATION",
+        entity_type="StaffInvitation",
+        entity_id=inv.id,
+        new_value={"email": inv.email},
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    db.refresh(inv)
+    dev_url = invite_url if settings.ENVIRONMENT.lower() == "development" else None
+    return _serialize_invitation(inv, db, dev_url=dev_url)
 
 
 @router.post("/staff", response_model=StaffResponse, status_code=status.HTTP_201_CREATED)
@@ -1224,8 +1541,12 @@ def admin_create_staff(
     actor: User = Depends(require_owner),
     db: Session = Depends(get_db),
 ):
-    if payload.role == UserRole.CUSTOMER:
-        raise HTTPException(status_code=400, detail="Staff role must be STAFF or OWNER.")
+    # Strictly enforce a SINGLE dedicated OWNER account
+    if payload.role != UserRole.STAFF:
+        raise HTTPException(
+            status_code=403,
+            detail="Only STAFF accounts can be created. Creating additional OWNER accounts is forbidden.",
+        )
     email = payload.email.lower().strip()
     phone = "".join(ch for ch in payload.phone if ch.isdigit())
     if db.scalar(select(User).where(or_(User.email == email, User.phone == phone))):
@@ -1235,7 +1556,7 @@ def admin_create_staff(
         email=email,
         phone=phone,
         password_hash=hash_password(payload.password),
-        role=payload.role,
+        role=UserRole.STAFF,
         is_active=True,
         is_mobile_verified=True,
         is_email_verified=True,
@@ -1246,7 +1567,7 @@ def admin_create_staff(
         user_id=u.id,
         full_name=payload.full_name.strip(),
         designation=payload.designation.strip(),
-        permissions={"all": payload.role == UserRole.OWNER, "confirm_offline_payments": True},
+        permissions={"granted_keys": []},
     )
     db.add(profile)
     record_audit_log(
@@ -1268,6 +1589,47 @@ def admin_create_staff(
         designation=profile.designation,
         role=u.role,
         is_active=u.is_active,
+        permissions=get_user_permissions(db, u),
+        last_login_at=u.last_login_at,
+        created_at=u.created_at,
+    )
+
+
+@router.put("/staff/{staff_id}/permissions", response_model=StaffResponse)
+def admin_update_staff_permissions(
+    staff_id: UUID,
+    payload: StaffPermissionsUpdateRequest,
+    request: Request,
+    actor: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+):
+    u = db.get(User, staff_id)
+    if u is None or u.role != UserRole.STAFF:
+        raise HTTPException(status_code=404, detail="Staff member not found (owner permissions cannot be modified).")
+    prev_keys = get_user_permissions(db, u)
+    new_keys = _sync_staff_permissions(db, u, payload.permission_keys, actor)
+    record_audit_log(
+        db,
+        actor=actor,
+        action="UPDATE_STAFF_PERMISSIONS",
+        entity_type="User",
+        entity_id=u.id,
+        previous_value={"permissions": prev_keys},
+        new_value={"permissions": new_keys},
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    db.refresh(u)
+    event_broker.publish("staff_updated", {"staff_id": str(u.id), "action": "permissions_changed"})
+    return StaffResponse(
+        id=u.id,
+        email=u.email,
+        phone=u.phone,
+        full_name=u.admin_profile.full_name if u.admin_profile else u.email,
+        designation=u.admin_profile.designation if u.admin_profile else u.role.value,
+        role=u.role,
+        is_active=u.is_active,
+        permissions=new_keys,
         last_login_at=u.last_login_at,
         created_at=u.created_at,
     )
@@ -1284,24 +1646,27 @@ def admin_update_staff(
     u = db.get(User, staff_id)
     if u is None or u.role == UserRole.CUSTOMER:
         raise HTTPException(status_code=404, detail="Staff member not found.")
-    if u.id == actor.id and payload.is_active is False:
-        raise HTTPException(status_code=400, detail="You cannot deactivate your own account.")
+    if u.role == UserRole.OWNER and payload.is_active is False:
+        raise HTTPException(status_code=400, detail="The dedicated owner account cannot be deactivated.")
+    if payload.role == UserRole.OWNER and u.role != UserRole.OWNER:
+        raise HTTPException(status_code=403, detail="Cannot promote staff to OWNER. Only one owner account is allowed.")
 
     prev = {"role": u.role.value, "is_active": u.is_active}
-    if payload.role is not None and payload.role != UserRole.CUSTOMER:
-        u.role = payload.role
     if payload.is_active is not None:
         u.is_active = payload.is_active
+        if not payload.is_active:
+            _revoke_all_user_sessions(db, u.id)
     if u.admin_profile:
         if payload.full_name is not None:
             u.admin_profile.full_name = payload.full_name.strip()
         if payload.designation is not None:
             u.admin_profile.designation = payload.designation.strip()
 
+    action_name = "STAFF_DEACTIVATED" if payload.is_active is False else "UPDATE_STAFF"
     record_audit_log(
         db,
         actor=actor,
-        action="UPDATE_STAFF",
+        action=action_name,
         entity_type="User",
         entity_id=u.id,
         previous_value=prev,
@@ -1310,6 +1675,7 @@ def admin_update_staff(
     )
     db.commit()
     db.refresh(u)
+    event_broker.publish("staff_updated", {"staff_id": str(u.id), "action": action_name})
     return StaffResponse(
         id=u.id,
         email=u.email,
@@ -1318,6 +1684,7 @@ def admin_update_staff(
         designation=u.admin_profile.designation if u.admin_profile else u.role.value,
         role=u.role,
         is_active=u.is_active,
+        permissions=get_user_permissions(db, u),
         last_login_at=u.last_login_at,
         created_at=u.created_at,
     )
@@ -1328,7 +1695,7 @@ def admin_update_staff(
 # ---------------------------------------------------------------------------
 @router.get("/settings", response_model=GymSettingsPublic)
 def admin_get_settings(
-    _actor: User = Depends(require_owner),
+    _actor: User = Depends(require_permission("manage_gym_settings")),
     db: Session = Depends(get_db),
 ):
     gs = get_or_create_settings(db)
@@ -1362,7 +1729,7 @@ def admin_get_settings(
 def admin_update_settings(
     payload: GymSettingsUpdate,
     request: Request,
-    actor: User = Depends(require_owner),
+    actor: User = Depends(require_permission("manage_gym_settings")),
     db: Session = Depends(get_db),
 ):
     gs = get_or_create_settings(db)
@@ -1394,7 +1761,7 @@ def admin_update_settings(
 def admin_list_audit_logs(
     action: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
-    _actor: User = Depends(require_owner),
+    _actor: User = Depends(require_permission("view_audit_logs")),
     db: Session = Depends(get_db),
 ):
     stmt = select(AuditLog)

@@ -70,8 +70,8 @@ export const RenewalPage: React.FC = () => {
                   ))}
                 </ul>
               </div>
-              <Button className="w-full mt-5" size="sm" onClick={() => navigate(`/checkout?planId=${p.id}`)}>
-                {active ? 'Renew with ' : 'Select '}{p.name}
+              <Button className="w-full mt-5" size="sm" onClick={() => navigate(`/submit-request?planId=${p.id}`)}>
+                {active ? 'Request Renewal: ' : 'Request '}{p.name}
               </Button>
             </Card>
           ))}

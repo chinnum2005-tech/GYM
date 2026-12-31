@@ -6,6 +6,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from sqlalchemy import text
+
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.database import Base, engine
@@ -31,21 +33,23 @@ async def lifespan(_app: FastAPI):
     logger.info("%s API shutting down", settings.APP_NAME)
 
 
+_show_docs = settings.ENABLE_API_DOCS and settings.ENVIRONMENT.lower() != "production"
 app = FastAPI(
     title=f"{settings.APP_NAME} API",
     description="Single-Gym Membership Management System backend (Customer Portal + Admin Portal).",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if _show_docs else None,
+    redoc_url="/redoc" if _show_docs else None,
+    openapi_url="/openapi.json" if _show_docs else None,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Razorpay-Signature", "X-Razorpay-Event-Id"],
 )
 
 
@@ -55,6 +59,9 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if settings.ENVIRONMENT.lower() == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 
@@ -69,8 +76,21 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
 
 @app.get("/health", tags=["Health"])
 def health_check():
+    db_ok = True
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("Health check database ping failed")
+        db_ok = False
+    if not db_ok:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "database": "unreachable"},
+        )
     return {
         "status": "ok",
+        "database": "connected",
         "app": settings.APP_NAME,
         "environment": settings.ENVIRONMENT,
         "razorpay_configured": settings.razorpay_enabled,

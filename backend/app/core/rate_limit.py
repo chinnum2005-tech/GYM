@@ -7,15 +7,21 @@ from fastapi import HTTPException, Request, status
 class SlidingWindowRateLimiter:
     """Thread-safe in-memory sliding-window rate limiter keyed by client IP + bucket."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_keys: int = 10_000) -> None:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._max_keys = max_keys
         self._lock = Lock()
 
     def check(self, key: str, max_requests: int, window_seconds: int) -> None:
         now = time.monotonic()
         cutoff = now - window_seconds
+        safe_key = key[:200]
         with self._lock:
-            dq = self._hits[key]
+            if len(self._hits) > self._max_keys:
+                stale_keys = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
+                for k in stale_keys:
+                    self._hits.pop(k, None)
+            dq = self._hits[safe_key]
             while dq and dq[0] <= cutoff:
                 dq.popleft()
             if len(dq) >= max_requests:

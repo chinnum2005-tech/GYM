@@ -70,9 +70,9 @@ export const PlansPage: React.FC = () => {
               <Button
                 className="w-full mt-7"
                 variant={p.is_featured ? 'primary' : 'secondary'}
-                onClick={() => navigate(`/checkout?planId=${p.id}`)}
+                onClick={() => navigate(`/submit-request?planId=${p.id}`)}
               >
-                Purchase {p.name}
+                Request {p.name}
               </Button>
             </Card>
           ))}

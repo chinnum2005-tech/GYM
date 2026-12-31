@@ -2,7 +2,7 @@ import React from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { useAuth } from './context/AuthContext'
 import { useRealtimeSync } from './lib/queryClient'
-import { LoadingScreen } from './components/ui'
+import { Card, LoadingScreen } from './components/ui'
 
 import { CustomerDashLayout, CustomerLayout } from './layouts/CustomerLayout'
 import { AdminLayout } from './layouts/AdminLayout'
@@ -10,7 +10,8 @@ import { AdminLayout } from './layouts/AdminLayout'
 import { LandingPage } from './pages/customer/LandingPage'
 import { PlansPage } from './pages/customer/PlansPage'
 import { AuthPage } from './pages/customer/AuthPage'
-import { CheckoutPage } from './pages/customer/CheckoutPage'
+import { SubmitRequestPage } from './pages/customer/SubmitRequestPage'
+import { ApplicationStatusPage } from './pages/customer/ApplicationStatusPage'
 import { CustomerDashboard } from './pages/customer/CustomerDashboard'
 import { ProfilePage } from './pages/customer/ProfilePage'
 import { PaymentHistoryPage } from './pages/customer/PaymentHistoryPage'
@@ -20,7 +21,9 @@ import { NotificationsPage } from './pages/customer/NotificationsPage'
 import { VerifyMembershipPage } from './pages/customer/VerifyMembershipPage'
 
 import { AdminLoginPage } from './pages/admin/AdminLoginPage'
+import { AcceptInvitePage } from './pages/admin/AcceptInvitePage'
 import { AdminDashboard } from './pages/admin/AdminDashboard'
+import { AdminMembershipRequests } from './pages/admin/AdminMembershipRequests'
 import { AdminCustomers } from './pages/admin/AdminCustomers'
 import { AdminPlans } from './pages/admin/AdminPlans'
 import { AdminCoupons } from './pages/admin/AdminCoupons'
@@ -40,14 +43,32 @@ const RequireCustomer: React.FC<{ children: React.ReactNode }> = ({ children }) 
   return <>{children}</>
 }
 
-const RequireAdmin: React.FC<{ ownerOnly?: boolean; children: React.ReactNode }> = ({
+const RequireActiveMember: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isAuthenticated, isCustomer, hasActiveMembership, loading } = useAuth()
+  if (loading) return <LoadingScreen label="Checking membership access..." />
+  if (!isAuthenticated || !isCustomer) return <Navigate to="/login" replace />
+  if (!hasActiveMembership) return <Navigate to="/application-status" replace />
+  return <>{children}</>
+}
+
+const RequireAdmin: React.FC<{ permission?: string; ownerOnly?: boolean; children: React.ReactNode }> = ({
+  permission,
   ownerOnly,
   children,
 }) => {
-  const { isAuthenticated, isAdminOrStaff, isOwner, loading } = useAuth()
+  const { isAuthenticated, isAdminOrStaff, isOwner, hasPermission, loading } = useAuth()
   if (loading) return <LoadingScreen label="Checking permissions..." />
   if (!isAuthenticated || !isAdminOrStaff) return <Navigate to="/admin/login" replace />
-  if (ownerOnly && !isOwner) return <Navigate to="/admin" replace />
+  if ((ownerOnly && !isOwner) || (permission && !hasPermission(permission))) {
+    return (
+      <Card className="p-8 text-center max-w-md mx-auto mt-16 space-y-2">
+        <h2 className="text-lg font-display font-bold text-white">Permission Denied (403)</h2>
+        <p className="text-sm text-muted">
+          You do not have permission to access this module. Contact the gym owner if you need access.
+        </p>
+      </Card>
+    )
+  }
   return <>{children}</>
 }
 
@@ -56,8 +77,9 @@ export const App: React.FC = () => {
 
   return (
     <Routes>
-      {/* Public QR verification */}
+      {/* Public QR verification & Staff invitation acceptance */}
       <Route path="/verify/:code" element={<VerifyMembershipPage />} />
+      <Route path="/staff/accept-invite" element={<AcceptInvitePage />} />
 
       {/* Public Customer Portal */}
       <Route element={<CustomerLayout />}>
@@ -65,10 +87,12 @@ export const App: React.FC = () => {
         <Route path="/plans" element={<PlansPage />} />
         <Route path="/login" element={<AuthPage initialMode="login" />} />
         <Route path="/register" element={<AuthPage initialMode="register" />} />
-        <Route path="/checkout" element={<CheckoutPage />} />
+        <Route path="/submit-request" element={<SubmitRequestPage />} />
+        {/* Redirect legacy direct /checkout URL cleanly into controlled request workflow */}
+        <Route path="/checkout" element={<SubmitRequestPage />} />
       </Route>
 
-      {/* Authenticated Customer Portal */}
+      {/* Stage-A & Stage-B Authenticated Customer Portal */}
       <Route
         element={
           <RequireCustomer>
@@ -76,18 +100,43 @@ export const App: React.FC = () => {
           </RequireCustomer>
         }
       >
-        <Route path="/dashboard" element={<CustomerDashboard />} />
+        {/* Stage A: Available to all registered customers / applicants */}
+        <Route path="/application-status" element={<ApplicationStatusPage />} />
         <Route path="/profile" element={<ProfilePage />} />
         <Route path="/payments" element={<PaymentHistoryPage />} />
-        <Route path="/membership-card" element={<MembershipCardPage />} />
         <Route path="/renew" element={<RenewalPage />} />
-        <Route path="/notifications" element={<NotificationsPage />} />
+
+        {/* Stage B: Strictly locked until admin confirms payment & activates membership */}
+        <Route
+          path="/dashboard"
+          element={
+            <RequireActiveMember>
+              <CustomerDashboard />
+            </RequireActiveMember>
+          }
+        />
+        <Route
+          path="/membership-card"
+          element={
+            <RequireActiveMember>
+              <MembershipCardPage />
+            </RequireActiveMember>
+          }
+        />
+        <Route
+          path="/notifications"
+          element={
+            <RequireActiveMember>
+              <NotificationsPage />
+            </RequireActiveMember>
+          }
+        />
       </Route>
 
       {/* Separate Admin Portal Auth */}
       <Route path="/admin/login" element={<AdminLoginPage />} />
 
-      {/* Protected Admin & Staff Portal */}
+      {/* Protected Admin & Staff Portal with Granular Permission Enforcement */}
       <Route
         path="/admin"
         element={
@@ -96,18 +145,82 @@ export const App: React.FC = () => {
           </RequireAdmin>
         }
       >
-        <Route index element={<AdminDashboard />} />
-        <Route path="customers" element={<AdminCustomers />} />
-        <Route path="registrations" element={<AdminRegistrations />} />
-        <Route path="memberships" element={<AdminMemberships />} />
-        <Route path="payments" element={<AdminPayments />} />
-        <Route path="plans" element={<AdminPlans />} />
-        <Route path="coupons" element={<AdminCoupons />} />
-        <Route path="reports" element={<AdminReports />} />
+        <Route
+          index
+          element={
+            <RequireAdmin permission="view_dashboard">
+              <AdminDashboard />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="membership-requests"
+          element={
+            <RequireAdmin permission="view_membership_requests">
+              <AdminMembershipRequests />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="customers"
+          element={
+            <RequireAdmin permission="view_customers">
+              <AdminCustomers />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="registrations"
+          element={
+            <RequireAdmin permission="view_membership_requests">
+              <AdminRegistrations />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="memberships"
+          element={
+            <RequireAdmin permission="manage_memberships">
+              <AdminMemberships />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="payments"
+          element={
+            <RequireAdmin permission="view_payments">
+              <AdminPayments />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="plans"
+          element={
+            <RequireAdmin permission="view_membership_plans">
+              <AdminPlans />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="coupons"
+          element={
+            <RequireAdmin permission="manage_discounts">
+              <AdminCoupons />
+            </RequireAdmin>
+          }
+        />
+        <Route
+          path="reports"
+          element={
+            <RequireAdmin permission="view_reports">
+              <AdminReports />
+            </RequireAdmin>
+          }
+        />
         <Route
           path="notifications"
           element={
-            <RequireAdmin ownerOnly>
+            <RequireAdmin permission="send_notifications">
               <AdminNotifications />
             </RequireAdmin>
           }
@@ -123,7 +236,7 @@ export const App: React.FC = () => {
         <Route
           path="audit-logs"
           element={
-            <RequireAdmin ownerOnly>
+            <RequireAdmin permission="view_audit_logs">
               <AdminAuditLogs />
             </RequireAdmin>
           }
@@ -131,7 +244,7 @@ export const App: React.FC = () => {
         <Route
           path="settings"
           element={
-            <RequireAdmin ownerOnly>
+            <RequireAdmin permission="manage_gym_settings">
               <AdminSettings />
             </RequireAdmin>
           }

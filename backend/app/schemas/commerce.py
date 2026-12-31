@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.models.enums import (
     MembershipStatus,
@@ -20,6 +20,16 @@ class RegistrationCreateRequest(BaseModel):
     phone: str | None = Field(default=None, min_length=10, max_length=15)
     coupon_code: str | None = Field(default=None, max_length=50)
     registration_type: RegistrationType = RegistrationType.NEW
+
+    @field_validator("phone")
+    @classmethod
+    def clean_reg_phone(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        digits = "".join(ch for ch in v if ch.isdigit())
+        if len(digits) < 10 or len(digits) > 15:
+            raise ValueError("Enter a valid mobile number (10-15 digits).")
+        return digits
 
 
 class RegistrationDetailsUpdate(BaseModel):
@@ -98,7 +108,7 @@ class RefundRequest(BaseModel):
 class PaymentResponse(BaseModel):
     id: UUID
     receipt_number: str
-    registration_id: UUID
+    registration_id: UUID | None = None
     registration_number: str | None = None
     user_id: UUID
     customer_name: str | None = None
@@ -144,7 +154,8 @@ class MembershipResponse(BaseModel):
     customer_phone: str | None = None
     customer_email: str | None = None
     plan_id: UUID
-    registration_id: UUID
+    registration_id: UUID | None = None
+    source_request_id: UUID | None = None
     plan_name_snapshot: str
     duration_days_snapshot: int
     price_paid: Decimal

@@ -10,7 +10,9 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
   const toast = useToast()
   const navigate = useNavigate()
   const [params] = useSearchParams()
-  const redirectTo = params.get('redirect') || '/dashboard'
+  const rawRedirect = params.get('redirect') || '/dashboard'
+  const redirectTo =
+    rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/dashboard'
 
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>(initialMode)
   const [loading, setLoading] = useState(false)
@@ -36,9 +38,13 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
     e.preventDefault()
     setLoading(true)
     try {
-      await login(identifier, password, 'customer')
+      const u = await login(identifier, password, 'customer')
       toast.success('Welcome back!')
-      navigate(redirectTo)
+      if (rawRedirect !== '/dashboard') {
+        navigate(redirectTo)
+      } else {
+        navigate(u.has_active_membership ? '/dashboard' : '/application-status')
+      }
     } catch (err) {
       toast.error(extractErrorMessage(err))
     } finally {
@@ -51,8 +57,8 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
     setLoading(true)
     try {
       await register({ full_name: fullName, email, phone, password: regPassword })
-      toast.success('Account created! Welcome aboard.')
-      navigate(redirectTo)
+      toast.success('Account created! Submit a membership request to get started.')
+      navigate(rawRedirect !== '/dashboard' ? redirectTo : '/application-status')
     } catch (err) {
       toast.error(extractErrorMessage(err))
     } finally {

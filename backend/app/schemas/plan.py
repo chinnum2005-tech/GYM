@@ -33,7 +33,7 @@ class PlanUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     duration_days: int | None = Field(default=None, gt=0, le=3650)
     original_price: Decimal | None = Field(default=None, ge=0)
-    offer_price: Decimal | None = None
+    offer_price: Decimal | None = Field(default=None, ge=0)
     clear_offer_price: bool = False
     facilities: list[str] | None = None
     is_featured: bool | None = None

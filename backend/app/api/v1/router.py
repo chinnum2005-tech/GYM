@@ -5,6 +5,7 @@ from app.api.v1 import (
     auth,
     customers,
     events,
+    membership_requests,
     memberships,
     notifications,
     payments,
@@ -17,6 +18,7 @@ api_router.include_router(auth.router)
 api_router.include_router(plans.router)
 api_router.include_router(customers.router)
 api_router.include_router(registrations.router)
+api_router.include_router(membership_requests.router)
 api_router.include_router(payments.router)
 api_router.include_router(memberships.router)
 api_router.include_router(notifications.router)

@@ -9,7 +9,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import get_current_user, require_customer
 from app.models.entities import Payment, Registration, User
-from app.models.enums import PaymentMethod, UserRole
+from app.models.enums import PaymentMethod, RegistrationStatus, UserRole
 from app.schemas.commerce import (
     CreateOrderRequest,
     CreateOrderResponse,
@@ -41,7 +41,14 @@ def create_order(
     if reg is None or reg.user_id != user.id:
         raise HTTPException(status_code=404, detail="Registration not found.")
 
-    # Re-validate live plan price before charging so cached stale prices are never charged
+    if reg.status == RegistrationStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="This registration is already completed and paid.")
+    if reg.status == RegistrationStatus.CANCELLED:
+        raise HTTPException(status_code=400, detail="Cancelled registrations cannot be paid.")
+
+    # Re-validate live plan price before charging so cached stale prices are never charged.
+    # If the customer had a coupon applied and it expired/became invalid, fail loudly instead of overcharging.
+    had_coupon = bool(reg.coupon_code_snapshot)
     bd = calculate_price_breakdown(
         db,
         plan_id=reg.plan_id,
@@ -49,6 +56,11 @@ def create_order(
         user_id=user.id,
         strict_coupon=False,
     )
+    if had_coupon and bd.coupon_error:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Previously applied coupon is no longer valid: {bd.coupon_error} Please create a fresh registration.",
+        )
     reg.plan_name_snapshot = bd.plan.name
     reg.duration_days_snapshot = bd.plan.duration_days
     reg.original_price = bd.original_price
@@ -112,7 +124,13 @@ def offline_request(
     if reg is None or reg.user_id != user.id:
         raise HTTPException(status_code=404, detail="Registration not found.")
 
+    if reg.status == RegistrationStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="This registration is already completed.")
+    if reg.status == RegistrationStatus.CANCELLED:
+        raise HTTPException(status_code=400, detail="Cancelled registrations cannot be paid.")
+
     # Always refresh against live plan pricing before creating pending offline payment
+    had_coupon = bool(reg.coupon_code_snapshot)
     bd = calculate_price_breakdown(
         db,
         plan_id=reg.plan_id,
@@ -120,6 +138,11 @@ def offline_request(
         user_id=user.id,
         strict_coupon=False,
     )
+    if had_coupon and bd.coupon_error:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Previously applied coupon is no longer valid: {bd.coupon_error} Please create a fresh registration.",
+        )
     reg.original_price = bd.original_price
     reg.discount_amount = bd.total_discount
     reg.tax_rate = bd.tax_rate
@@ -185,9 +208,28 @@ def download_receipt_pdf(
     if user.role == UserRole.CUSTOMER and payment.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    reg = db.get(Registration, payment.registration_id)
+    reg = db.get(Registration, payment.registration_id) if payment.registration_id else None
+    if reg is None and payment.membership_request_id:
+        mreq = payment.membership_request
+        if mreq is not None:
+            cust = mreq.customer
+            # Lightweight duck-typed view matching Registration fields for PDF receipt
+            from types import SimpleNamespace
+            reg = SimpleNamespace(
+                registration_number=mreq.request_number,
+                full_name=cust.customer_profile.full_name if (cust and cust.customer_profile) else cust.email,
+                email=cust.email,
+                phone=cust.phone,
+                plan_name_snapshot=mreq.plan_name_snapshot,
+                duration_days_snapshot=mreq.duration_days_snapshot,
+                original_price=mreq.plan_price_snapshot,
+                discount_amount=mreq.discount_snapshot,
+                tax_rate=mreq.tax_rate_snapshot,
+                tax_amount=mreq.tax_amount_snapshot,
+                coupon_code_snapshot=mreq.coupon_code_snapshot,
+            )
     if reg is None:
-        raise HTTPException(status_code=404, detail="Registration not found.")
+        raise HTTPException(status_code=404, detail="Associated registration or request not found.")
 
     gs = get_or_create_settings(db)
     pdf_bytes = generate_receipt_pdf(payment=payment, registration=reg, gym=gs)

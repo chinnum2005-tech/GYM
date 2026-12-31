@@ -39,11 +39,23 @@ export function humanizeEnum(val: string | null | undefined): string {
 export function statusColorClasses(status: string): string {
   switch (status.toUpperCase()) {
     case 'ACTIVE':
+    case 'ACTIVATED':
+    case 'ACCEPTED':
+    case 'CONFIRMED':
     case 'SUCCESS':
     case 'COMPLETED':
     case 'PROCESSED':
+    case 'PAID':
       return 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+    case 'APPROVED':
+    case 'PAYMENT_LINK_SENT':
+    case 'SENT':
+      return 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+    case 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION':
+    case 'AWAITING_ADMIN_CONFIRMATION':
+      return 'bg-purple-500/15 text-purple-300 border-purple-500/30'
     case 'PENDING':
+    case 'PENDING_ADMIN_REVIEW':
     case 'PENDING_PAYMENT':
     case 'CREATED':
     case 'DRAFT':
@@ -51,11 +63,14 @@ export function statusColorClasses(status: string): string {
     case 'SUSPENDED':
     case 'PARTIALLY_REFUNDED':
       return 'bg-orange-500/15 text-orange-300 border-orange-500/30'
-    case 'EXPIRED':
+    case 'REJECTED':
     case 'FAILED':
     case 'CANCELLED':
+    case 'REVOKED':
     case 'REFUNDED':
       return 'bg-red-500/15 text-red-400 border-red-500/30'
+    case 'EXPIRED':
+      return 'bg-zinc-500/15 text-zinc-300 border-zinc-500/30'
     default:
       return 'bg-white/10 text-muted border-white/15'
   }

@@ -17,7 +17,7 @@ import { Logo } from '../components/brand/Logo'
 import { Button } from '../components/ui'
 
 export const CustomerLayout: React.FC = () => {
-  const { user, isAuthenticated, isCustomer, logout } = useAuth()
+  const { user, isAuthenticated, isCustomer, hasActiveMembership, logout } = useAuth()
   const { data: gym } = usePublicSettings()
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
@@ -41,8 +41,11 @@ export const CustomerLayout: React.FC = () => {
             <a href="/#facilities" className="hover:text-white transition-colors">Facilities</a>
             <a href="/#location" className="hover:text-white transition-colors">Location</a>
             {isCustomer && (
-              <NavLink to="/dashboard" className={({ isActive }) => isActive ? 'text-accent' : 'hover:text-white transition-colors'}>
-                Dashboard
+              <NavLink
+                to={hasActiveMembership ? '/dashboard' : '/application-status'}
+                className={({ isActive }) => isActive ? 'text-accent' : 'hover:text-white transition-colors'}
+              >
+                {hasActiveMembership ? 'Member Dashboard' : 'Application Status'}
               </NavLink>
             )}
           </nav>
@@ -57,7 +60,7 @@ export const CustomerLayout: React.FC = () => {
                 >
                   <Bell className="h-4 w-4" />
                 </Link>
-                <Link to="/dashboard">
+                <Link to={hasActiveMembership ? '/dashboard' : '/application-status'}>
                   <Button variant="secondary" size="sm">
                     <User className="h-3.5 w-3.5" />
                     {user?.full_name.split(' ')[0]}
@@ -147,19 +150,27 @@ export const CustomerLayout: React.FC = () => {
 }
 
 export const CustomerDashLayout: React.FC = () => {
-  const { user, logout } = useAuth()
+  const { user, hasActiveMembership, logout } = useAuth()
   const { data: gym } = usePublicSettings()
   const navigate = useNavigate()
   const [mobileOpen, setMobileOpen] = useState(false)
 
-  const navItems = [
-    { to: '/dashboard', label: 'Overview', icon: LayoutDashboard },
-    { to: '/membership-card', label: 'Member Card', icon: QrCode },
-    { to: '/renew', label: 'Renew / Plans', icon: RefreshCw },
-    { to: '/payments', label: 'Payments', icon: CreditCard },
-    { to: '/notifications', label: 'Notifications', icon: Bell },
-    { to: '/profile', label: 'Profile', icon: User },
-  ]
+  const navItems = hasActiveMembership
+    ? [
+        { to: '/dashboard', label: 'Member Dashboard', icon: LayoutDashboard },
+        { to: '/membership-card', label: 'Member Card', icon: QrCode },
+        { to: '/application-status', label: 'Application Status', icon: RefreshCw },
+        { to: '/renew', label: 'Renew / Plans', icon: RefreshCw },
+        { to: '/payments', label: 'Payments', icon: CreditCard },
+        { to: '/notifications', label: 'Notifications', icon: Bell },
+        { to: '/profile', label: 'Profile', icon: User },
+      ]
+    : [
+        { to: '/application-status', label: 'Application Status', icon: LayoutDashboard },
+        { to: '/renew', label: 'Membership Plans', icon: RefreshCw },
+        { to: '/payments', label: 'Payment History', icon: CreditCard },
+        { to: '/profile', label: 'Profile', icon: User },
+      ]
 
   return (
     <div className="min-h-screen bg-obsidian text-white flex flex-col lg:flex-row">

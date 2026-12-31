@@ -11,12 +11,14 @@ from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models.entities import User
-from app.models.enums import UserRole
+from app.core.permissions import ALL_PERMISSION_KEYS
+from app.models.entities import Membership, Permission, StaffPermission, User
+from app.models.enums import MembershipStatus, UserRole
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -164,5 +166,77 @@ def require_owner(user: User = Depends(get_current_user)) -> User:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Owner/Admin privileges required for this action.",
+        )
+    return user
+
+
+def get_user_permissions(db: Session, user: User) -> list[str]:
+    """Return live permission keys for a user from the database (never cached in JWT)."""
+    if user.role == UserRole.OWNER:
+        return sorted(ALL_PERMISSION_KEYS)
+    if user.role != UserRole.STAFF:
+        return []
+    keys = db.scalars(
+        select(Permission.permission_key)
+        .join(StaffPermission, StaffPermission.permission_id == Permission.id)
+        .where(StaffPermission.staff_id == user.id)
+    ).all()
+    return sorted(keys)
+
+
+def require_permission(permission_key: str):
+    """FastAPI dependency enforcing granular DB-backed permission checks on every call."""
+
+    def _checker(
+        user: User = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> User:
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account deactivated.",
+            )
+        if user.role == UserRole.OWNER:
+            return user
+        if user.role != UserRole.STAFF:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Administrator or staff privileges required.",
+            )
+        granted = get_user_permissions(db, user)
+        if permission_key not in granted:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: missing '{permission_key}'.",
+            )
+        return user
+
+    return _checker
+
+
+def get_active_membership(db: Session, user_id: UUID) -> Membership | None:
+    """Return the user's current active, non-expired membership (or None)."""
+    now = utcnow()
+    return db.scalar(
+        select(Membership)
+        .where(
+            Membership.user_id == user_id,
+            Membership.status == MembershipStatus.ACTIVE,
+            Membership.end_date >= now,
+        )
+        .order_by(Membership.end_date.desc())
+    )
+
+
+def require_active_member(
+    user: User = Depends(require_customer),
+    db: Session = Depends(get_db),
+) -> User:
+    """Stage-B gate: blocks unapproved, pending, suspended, cancelled, or expired customers."""
+    active = get_active_membership(db, user.id)
+    if active is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active approved membership required. Check your application status.",
         )
     return user

@@ -17,6 +17,9 @@ export interface UserSummary {
   is_mobile_verified: boolean
   is_email_verified: boolean
   profile_completed: boolean
+  permissions: string[]
+  has_active_membership: boolean
+  access_stage: string
   created_at: string
 }
 
@@ -251,6 +254,116 @@ export interface StaffMember {
   designation: string
   role: UserRole
   is_active: boolean
+  permissions: string[]
   last_login_at: string | null
   created_at: string
+}
+
+export interface PermissionItem {
+  key: string
+  label: string
+  description: string
+}
+
+export type StaffInvitationStatus = 'PENDING' | 'ACCEPTED' | 'EXPIRED' | 'REVOKED'
+
+export interface StaffInvitation {
+  id: string
+  email: string
+  phone: string | null
+  full_name: string
+  designation: string
+  permission_keys: string[]
+  status: StaffInvitationStatus
+  invited_by_email: string | null
+  expires_at: string
+  accepted_at: string | null
+  created_at: string
+  dev_invite_url?: string | null
+}
+
+export type MembershipRequestStatus =
+  | 'PENDING_ADMIN_REVIEW'
+  | 'APPROVED'
+  | 'PAYMENT_LINK_SENT'
+  | 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION'
+  | 'ACTIVATED'
+  | 'REJECTED'
+  | 'CANCELLED'
+
+export type PaymentLinkStatus = 'CREATED' | 'SENT' | 'PAID' | 'EXPIRED' | 'CANCELLED'
+
+export interface PaymentLink {
+  id: string
+  membership_request_id: string
+  gateway_link_id: string | null
+  payment_url: string
+  amount: string | number
+  currency: string
+  status: PaymentLinkStatus
+  created_by_name: string | null
+  sent_at: string | null
+  expires_at: string | null
+  cancelled_at: string | null
+  notes: string | null
+  created_at: string
+}
+
+export interface RequestPaymentSummary {
+  id: string
+  receipt_number: string
+  amount: string | number
+  payment_method: PaymentMethod
+  status: PaymentStatus
+  confirmation_status: string
+  gateway_payment_id: string | null
+  offline_reference: string | null
+  verified_at: string | null
+  confirmed_at: string | null
+  confirmed_by_name: string | null
+  paid_at: string | null
+  created_at: string
+}
+
+export interface MembershipRequest {
+  id: string
+  request_number: string
+  customer_id: string
+  customer_name: string
+  customer_email: string
+  customer_phone: string
+  plan_id: string
+  plan_name_snapshot: string
+  duration_days_snapshot: number
+  plan_price_snapshot: string | number
+  discount_snapshot: string | number
+  tax_rate_snapshot: string | number
+  tax_amount_snapshot: string | number
+  final_amount: string | number
+  coupon_code_snapshot: string | null
+  status: MembershipRequestStatus
+  assigned_staff_id: string | null
+  assigned_staff_name: string | null
+  reviewed_by_name: string | null
+  reviewed_at: string | null
+  rejection_reason: string | null
+  notes: string | null
+  active_payment_link: PaymentLink | null
+  payment_links: PaymentLink[]
+  payments: RequestPaymentSummary[]
+  activated_membership_number: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CustomerAccessStatus {
+  access_stage: string
+  has_active_membership: boolean
+  membership_status: string
+  active_membership_number: string | null
+  active_plan_name: string | null
+  active_expiry: string | null
+  latest_request: MembershipRequest | null
+  can_access_dashboard: boolean
+  can_submit_request: boolean
 }

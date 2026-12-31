@@ -53,6 +53,11 @@ def download_membership_card_pdf(
         raise HTTPException(status_code=404, detail="Membership not found.")
     if user.role == UserRole.CUSTOMER and m.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied.")
+    if user.role == UserRole.CUSTOMER and m.status != MembershipStatus.ACTIVE:
+        raise HTTPException(
+            status_code=403,
+            detail="Digital membership card is only available while your membership is ACTIVE.",
+        )
 
     gs = get_or_create_settings(db)
     member_name = m.user.customer_profile.full_name if (m.user and m.user.customer_profile) else m.user.email

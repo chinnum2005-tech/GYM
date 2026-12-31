@@ -23,6 +23,10 @@ services:
         value: "Apex Iron Gym"
       - key: ENVIRONMENT
         value: "production"
+      - key: DEBUG
+        value: "false"
+      - key: ENABLE_API_DOCS
+        value: "false"
       - key: COOKIE_SECURE
         value: "true"
       - key: OTP_DEV_LOG_ONLY

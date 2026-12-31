@@ -13,10 +13,11 @@ os.environ["RAZORPAY_WEBHOOK_SECRET"] = "rzp_webhook_secret_789"
 os.environ["DATABASE_URL"] = "sqlite://"
 
 from app.core.database import Base, get_db
+from app.core.permissions import PERMISSION_DEFINITIONS, ROLE_DEFINITIONS
 from app.core.rate_limit import rate_limiter
 from app.core.security import hash_password
 from app.main import app
-from app.models.entities import AdminProfile, MembershipPlan, User
+from app.models.entities import AdminProfile, MembershipPlan, Permission, Role, StaffPermission, User
 from app.models.enums import UserRole
 from app.services.pricing import get_or_create_settings
 from decimal import Decimal
@@ -43,6 +44,15 @@ def db_session():
 
     get_or_create_settings(db)
 
+    for rname, rdesc in ROLE_DEFINITIONS:
+        db.add(Role(name=rname, description=rdesc))
+    perm_map = {}
+    for key, label, desc in PERMISSION_DEFINITIONS:
+        perm = Permission(permission_key=key, label=label, description=desc)
+        db.add(perm)
+        db.flush()
+        perm_map[key] = perm
+
     owner = User(
         email="owner@test.gym",
         phone="9000000001",
@@ -66,6 +76,8 @@ def db_session():
     db.add(staff)
     db.flush()
     db.add(AdminProfile(user_id=staff.id, full_name="Test Staff", designation="Staff"))
+    for pk in ("view_dashboard", "view_customers", "view_payments", "confirm_payments"):
+        db.add(StaffPermission(staff_id=staff.id, permission_id=perm_map[pk].id, granted_by_id=owner.id))
 
     monthly = MembershipPlan(
         name="Monthly",

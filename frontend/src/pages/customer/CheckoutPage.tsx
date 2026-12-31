@@ -42,9 +42,8 @@ export const CheckoutPage: React.FC = () => {
   const [phone, setPhone] = useState('')
   const [couponInput, setCouponInput] = useState('')
   const [appliedCode, setAppliedCode] = useState('')
-  const [method, setMethod] = useState<PaymentMethod>(
-    gym?.online_payment_enabled ? 'RAZORPAY' : 'UPI_AT_GYM'
-  )
+  const [method, setMethod] = useState<PaymentMethod>('UPI_AT_GYM')
+  const [methodInitialized, setMethodInitialized] = useState(false)
   const [notes, setNotes] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [resultPayment, setResultPayment] = useState<Payment | null>(null)
@@ -58,10 +57,13 @@ export const CheckoutPage: React.FC = () => {
   }, [user])
 
   useEffect(() => {
-    if (gym && !gym.online_payment_enabled && method === 'RAZORPAY') {
+    if (gym && !methodInitialized) {
+      setMethod(gym.online_payment_enabled ? 'RAZORPAY' : 'UPI_AT_GYM')
+      setMethodInitialized(true)
+    } else if (gym && !gym.online_payment_enabled && method === 'RAZORPAY') {
       setMethod('UPI_AT_GYM')
     }
-  }, [gym, method])
+  }, [gym, method, methodInitialized])
 
   const { data: quote, isFetching: quoteLoading } = useQuery({
     queryKey: ['quote', planId, appliedCode],
@@ -135,6 +137,11 @@ export const CheckoutPage: React.FC = () => {
             contact: order.customer_phone,
           },
           theme: { color: '#C6FF3D' },
+          modal: {
+            ondismiss: () => {
+              toast.info('Payment window closed. Your registration was not activated.')
+            },
+          },
           handler: async (response: {
             razorpay_order_id: string
             razorpay_payment_id: string

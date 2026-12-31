@@ -40,6 +40,11 @@ interface DashboardData {
     expired_memberships: number
     pending_registrations: number
     pending_payments: number
+    new_membership_requests?: number
+    requests_awaiting_approval?: number
+    approved_awaiting_payment?: number
+    payments_awaiting_confirmation?: number
+    pending_staff_invitations?: number
     total_revenue: number
     monthly_revenue: number
     new_customers_this_month: number
@@ -74,14 +79,14 @@ export const AdminDashboard: React.FC = () => {
 
   const s = data.summary
   const kpis = [
+    { label: 'New Requests', value: (s.new_membership_requests ?? 0).toLocaleString('en-IN'), icon: Clock, accent: 'text-amber-300' },
+    { label: 'Awaiting Payment', value: (s.approved_awaiting_payment ?? 0).toLocaleString('en-IN'), icon: AlertCircle, accent: 'text-sky-300' },
+    { label: 'Confirm Payments', value: (s.payments_awaiting_confirmation ?? 0).toLocaleString('en-IN'), icon: CreditCard, accent: 'text-purple-300' },
+    { label: 'Pending Staff Invites', value: (s.pending_staff_invitations ?? 0).toLocaleString('en-IN'), icon: UserPlus, accent: 'text-white' },
     { label: 'Total Customers', value: s.total_customers.toLocaleString('en-IN'), icon: Users, accent: 'text-white' },
     { label: 'Active Memberships', value: s.active_memberships.toLocaleString('en-IN'), icon: TrendingUp, accent: 'text-accent' },
     { label: 'Expired Memberships', value: s.expired_memberships.toLocaleString('en-IN'), icon: XCircle, accent: 'text-red-400' },
-    { label: 'Pending Registrations', value: s.pending_registrations.toLocaleString('en-IN'), icon: Clock, accent: 'text-amber-300' },
-    { label: 'Pending Payments', value: s.pending_payments.toLocaleString('en-IN'), icon: AlertCircle, accent: 'text-amber-300' },
     { label: 'Total Revenue', value: formatINR(s.total_revenue), icon: BadgeIndianRupee, accent: 'text-accent' },
-    { label: 'Monthly Revenue', value: formatINR(s.monthly_revenue), icon: CreditCard, accent: 'text-emerald-400' },
-    { label: 'New This Month', value: s.new_customers_this_month.toLocaleString('en-IN'), icon: UserPlus, accent: 'text-white' },
   ]
 
   return (
@@ -91,12 +96,12 @@ export const AdminDashboard: React.FC = () => {
           <h1 className="text-2xl font-display font-bold text-white">Dashboard Overview</h1>
           <p className="text-sm text-muted mt-0.5">Live metrics calculated directly from the database.</p>
         </div>
-        {s.pending_payments > 0 && (
+        {((s.new_membership_requests ?? 0) > 0 || (s.payments_awaiting_confirmation ?? 0) > 0) && (
           <Link
-            to="/admin/payments"
-            className="text-xs font-semibold text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2 hover:bg-amber-500/20 transition-colors"
+            to="/admin/membership-requests"
+            className="text-xs font-semibold text-purple-200 bg-purple-500/15 border border-purple-500/30 rounded-xl px-3.5 py-2 hover:bg-purple-500/25 transition-colors"
           >
-            {s.pending_payments} pending payment(s) awaiting confirmation →
+            {s.new_membership_requests ?? 0} request(s) to review • {s.payments_awaiting_confirmation ?? 0} payment(s) to confirm →
           </Link>
         )}
       </div>
