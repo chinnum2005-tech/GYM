@@ -57,24 +57,96 @@ def generate_otp_code(length: int = 6) -> str:
     return "".join(str(secrets.randbelow(10)) for _ in range(length))
 
 
-def create_access_token(user_id: UUID, role: UserRole) -> tuple[str, int]:
-    expires_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    expire = utcnow() + expires_delta
+def create_access_token(
+    user_id: UUID,
+    role: UserRole,
+    token_version: int = 0,
+) -> tuple[str, int]:
+    cfg = get_settings()
+    now_dt = utcnow()
+    expires_delta = timedelta(minutes=cfg.ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = now_dt + expires_delta
     payload: dict[str, Any] = {
         "sub": str(user_id),
         "role": role.value,
         "type": "access",
-        "iat": int(utcnow().timestamp()),
+        "tv": int(token_version),
+        "iss": cfg.JWT_ISSUER,
+        "aud": cfg.JWT_AUDIENCE,
+        "iat": int(now_dt.timestamp()),
+        "nbf": int(now_dt.timestamp()),
         "exp": int(expire.timestamp()),
-        "jti": secrets.token_hex(8),
+        "jti": secrets.token_hex(12),
     }
-    token = jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+    token = jwt.encode(payload, cfg.SECRET_KEY, algorithm=ALGORITHM)
     return token, int(expires_delta.total_seconds())
 
 
-def decode_access_token(token: str) -> dict[str, Any]:
+def create_challenge_token(user_id: UUID, purpose: str, expire_minutes: int = 5) -> str:
+    """Create a short-lived restricted JWT for 2FA verification or enrollment only."""
+    cfg = get_settings()
+    now_dt = utcnow()
+    payload: dict[str, Any] = {
+        "sub": str(user_id),
+        "type": purpose,
+        "iss": cfg.JWT_ISSUER,
+        "aud": cfg.JWT_AUDIENCE,
+        "iat": int(now_dt.timestamp()),
+        "nbf": int(now_dt.timestamp()),
+        "exp": int((now_dt + timedelta(minutes=expire_minutes)).timestamp()),
+        "jti": secrets.token_hex(12),
+    }
+    return jwt.encode(payload, cfg.SECRET_KEY, algorithm=ALGORITHM)
+
+
+def decode_challenge_token(token: str, allowed_purposes: tuple[str, ...]) -> dict[str, Any]:
+    cfg = get_settings()
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != ALGORITHM:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid challenge token algorithm.",
+            )
+        payload = jwt.decode(
+            token,
+            cfg.SECRET_KEY,
+            algorithms=[ALGORITHM],
+            issuer=cfg.JWT_ISSUER,
+            audience=cfg.JWT_AUDIENCE,
+            options={"require_exp": True, "require_iat": True, "require_sub": True},
+        )
+    except JWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired verification challenge.",
+        ) from exc
+    if payload.get("type") not in allowed_purposes:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid challenge token purpose.",
+        )
+    return payload
+
+
+def decode_access_token(token: str) -> dict[str, Any]:
+    cfg = get_settings()
+    try:
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != ALGORITHM:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token algorithm.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        payload = jwt.decode(
+            token,
+            cfg.SECRET_KEY,
+            algorithms=[ALGORITHM],
+            issuer=cfg.JWT_ISSUER,
+            audience=cfg.JWT_AUDIENCE,
+            options={"require_exp": True, "require_iat": True, "require_sub": True},
+        )
     except JWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -127,6 +199,13 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account not found or deactivated.",
+        )
+    token_version = payload.get("tv")
+    if token_version is None or int(token_version) != int(user.token_version or 0):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been revoked. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     return user
 

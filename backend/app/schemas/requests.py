@@ -141,11 +141,31 @@ class RequestPaymentSummary(BaseModel):
     created_at: datetime
 
 
+class SendQrRequest(BaseModel):
+    admin_notes: str | None = Field(default=None, max_length=1000)
+    send_email: bool = True
+
+
+class MarkUnderReviewRequest(BaseModel):
+    admin_notes: str | None = Field(default=None, max_length=1000)
+
+
+class ApprovePaymentRequest(BaseModel):
+    payment_reference: str | None = Field(default=None, max_length=120)
+    payment_method: PaymentMethod = PaymentMethod.UPI_QR
+    admin_notes: str | None = Field(default=None, max_length=1000)
+    verified_in_bank: bool = Field(
+        default=False,
+        description="Must be true to confirm the owner/staff verified the actual bank/UPI transaction.",
+    )
+
+
 class ConfirmRequestPaymentRequest(BaseModel):
     payment_id: UUID | None = None
     offline_reference: str | None = Field(default=None, max_length=150)
     payment_method: PaymentMethod | None = None
     internal_notes: str | None = Field(default=None, max_length=1000)
+    verified_in_bank: bool = True
 
 
 class RecordOfflineRequestPayment(BaseModel):
@@ -177,8 +197,20 @@ class MembershipRequestResponse(BaseModel):
     reviewed_at: datetime | None = None
     rejection_reason: str | None = None
     notes: str | None = None
-    active_payment_link: PaymentLinkResponse | None = None
-    payment_links: list[PaymentLinkResponse] = Field(default_factory=list)
+    # Manual UPI QR fields
+    qr_sent_at: datetime | None = None
+    qr_sent_by_name: str | None = None
+    has_qr_code: bool = False
+    upi_id: str | None = None
+    upi_payee_name: str | None = None
+    upi_instructions: str | None = None
+    payment_reference: str | None = None
+    has_screenshot: bool = False
+    proof_submitted_at: datetime | None = None
+    proof_notes: str | None = None
+    admin_notes: str | None = None
+    approved_by_name: str | None = None
+    approved_at: datetime | None = None
     payments: list[RequestPaymentSummary] = Field(default_factory=list)
     activated_membership_number: str | None = None
     created_at: datetime

@@ -1,24 +1,24 @@
-# Apex Iron Gym — Single-Gym Membership Management System
+# MD Fitness — Single-Gym Membership Management System
 
-Full-stack web application with two separate, responsive portals (**Customer Portal** and **Admin Portal**) backed by a shared **FastAPI** REST API and **PostgreSQL** database with real-time Server-Sent Events (SSE) synchronization.
+Full-stack web application with two separate, responsive portals (**Member Portal** and **Admin Portal**) backed by a shared **FastAPI** REST API and **PostgreSQL** database with real-time Server-Sent Events (SSE) synchronization.
 
 ## Architecture
 
 ```
-Customer Portal (React + TS + Tailwind) ──┐
-                                          ├──▶ FastAPI Backend (/api/v1 + SSE) ──▶ PostgreSQL
-Admin Portal    (React + TS + Recharts) ──┘            │
-                                                       ├── Razorpay API & Webhooks (HMAC-SHA256)
-                                                       ├── PDF Receipts, Member Cards (QR), Reports
-                                                       └── SMTP Email / OTP Provider Hooks
+Member Portal (React + TS + Tailwind) ──┐
+                                        ├──▶ FastAPI Backend (/api/v1 + SSE) ──▶ PostgreSQL
+Admin Portal  (React + TS + Recharts) ──┘            │
+                                                     ├── Manual UPI QR Payments (Owner-Verified)
+                                                     ├── PDF Receipts, Member Cards (QR), Reports
+                                                     └── SMTP Email / OTP Provider Hooks + Redis
 ```
 
 ## Key Features Implemented
 
-### Customer Portal (`/`, `/plans`, `/login`, `/register`, `/checkout`, `/dashboard`, `/profile`, `/payments`, `/membership-card`, `/renew`, `/notifications`, `/verify/:code`)
-- Dynamic dark-theme landing page with gym branding, live database plans, facilities, operating hours, contact details, and Google Maps embed.
-- Registration, secure Argon2 + JWT login with refresh-token rotation, OTP mobile verification, and OTP password recovery.
-- Step-by-step checkout with authoritative backend price calculation, coupon validation (non-stacking by default), **Razorpay** online payment verification, and **Cash/UPI at Gym** offline pending workflow.
+### Member Portal (`/`, `/plans`, `/login`, `/register`, `/submit-request`, `/application-status`, `/dashboard`, `/profile`, `/payments`, `/membership-card`, `/renew`, `/notifications`, `/verify/:code`)
+- Dynamic dark-theme landing page with MD Fitness branding, live database plans, facilities, operating hours, contact details, and Google Maps embed.
+- Registration, secure Argon2 + JWT login with refresh-token rotation, OTP mobile verification, CSPRNG password reset links, and verified contact changes.
+- **Manual UPI QR Payment Workflow:** Member selects a plan → submits a **Payment Request** → Owner shares their UPI QR code → member scans & pays directly via any UPI app → uploads screenshot & UTR reference → membership activates **only after** Owner/authorized-staff verifies the actual bank/UPI transaction and approves (`REQUESTED → QR_SENT → PAYMENT_SUBMITTED → UNDER_REVIEW → APPROVED / REJECTED / CANCELLED`).
 - Customer dashboard displaying active status, remaining days, start/expiry dates, recent transactions, notifications, and renewal policy notice.
 - Digital membership card with opaque QR token (no PII exposed), public `/verify/:code` endpoint, and downloadable PDF card.
 - Payment history table with downloadable PDF receipts.
@@ -32,10 +32,10 @@ Admin Portal    (React + TS + Recharts) ──┘            │
 - Payment management (filters, offline Cash/UPI confirmation with reference & staff attribution, Owner-only refunds, PDF receipt downloads).
 - Membership management (search by membership number, suspend/reactivate/cancel with audit history).
 - Revenue reports with date range filtering + CSV & PDF export.
-- Broadcast announcements & expiry reminders, Owner-only Staff & Roles management, immutable Audit Logs, and Gym Settings (tax, renewal policy, offline instructions, Razorpay configuration status).
+- Broadcast announcements & expiry reminders, Owner-only Staff & Roles management, immutable Audit Logs, and Gym Settings (tax, renewal policy, Owner UPI QR upload & instructions).
 
-### Database Schema (16 Tables via SQLAlchemy 2.0 + Alembic)
-`users`, `customer_profiles`, `admin_profiles`, `membership_plans`, `registrations`, `memberships`, `payments`, `payment_transactions`, `coupons`, `coupon_redemptions`, `notifications`, `membership_history`, `gym_settings`, `audit_logs`, `refresh_tokens`, `otp_codes`.
+### Database Schema (25 Tables via SQLAlchemy 2.0 + Alembic)
+Includes `users`, `customer_profiles`, `admin_profiles`, `membership_plans`, `registrations`, `memberships`, `payments`, `payment_transactions`, `coupons`, `coupon_redemptions`, `notifications`, `membership_history`, `gym_settings`, `audit_logs`, `refresh_tokens`, `otp_codes`, `roles`, `permissions`, `staff_permissions`, `staff_invitations`, `membership_requests`, `payment_links`, `recovery_codes`, `password_reset_tokens`, and `contact_change_requests`.
 
 All monetary fields use `NUMERIC(12,2)` (never floats), IDs use `UUID`, and timestamps are stored in UTC.
 
@@ -63,8 +63,8 @@ Interactive API docs: **http://localhost:8000/docs**
 #### Default Seeded Accounts (change immediately after first login!)
 | Role | Email | Mobile | Password |
 |---|---|---|---|
-| **OWNER / Admin** | `owner@apexiron.gym` | `9000000001` | `ChangeMe@Owner123!` |
-| **STAFF** | `staff@apexiron.gym` | `9000000002` | `ChangeMe@Staff123!` |
+| **OWNER / Admin** | `owner@mdfitness.gym` | `9000000001` | `ChangeMe@Owner123!` |
+| **STAFF** | `staff@mdfitness.gym` | `9000000002` | `ChangeMe@Staff123!` |
 
 Override these via `SEED_OWNER_*` and `SEED_STAFF_*` in `backend/.env`.
 
@@ -92,10 +92,10 @@ cd backend
 
 Copy `backend/.env.example` to `backend/.env`:
 
-- **Razorpay (Online Payments & Webhooks):**
-  - `RAZORPAY_KEY_ID` — Public key ID (returned to checkout)
-  - `RAZORPAY_KEY_SECRET` — Secret key (never sent to frontend)
-  - `RAZORPAY_WEBHOOK_SECRET` — Webhook secret for `POST /api/v1/webhooks/razorpay` (verified against raw request body)
+- **Payments (Manual UPI QR Code):**
+  - No online payment gateway or API keys are required. Upload the gym owner's UPI QR code inside **Admin Portal → Gym Settings**.
+- **Redis (Distributed Rate Limiting):**
+  - `REDIS_URL` — Required in production when `DISTRIBUTED_RATE_LIMITING=true`.
 - **Email (SMTP):**
   - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_USE_TLS`
 - **OTP / SMS:**
@@ -116,7 +116,7 @@ Copy `backend/.env.example` to `backend/.env`:
    - **`apex-iron-db`** — Managed PostgreSQL database
    - **`apex-iron-api`** — FastAPI backend (Python 3.11.9, runs `alembic upgrade head && python -m app.services.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT`)
    - **`apex-iron-web`** — Static React + Vite frontend with SPA rewrite (`/* -> /index.html`)
-4. Enter values for the prompted secret env vars on `apex-iron-api` (`SEED_OWNER_PASSWORD`, `SEED_STAFF_PASSWORD`, and optional `RAZORPAY_*` / `SMTP_*` keys).
+4. Enter values for the prompted secret env vars on `apex-iron-api` (`SEED_OWNER_PASSWORD`, `SEED_STAFF_PASSWORD`, `REDIS_URL`, and optional `SMTP_*` keys).
 5. If Render assigns suffixed URLs (e.g. `apex-iron-api-xxxx.onrender.com`), update:
    - `VITE_API_BASE_URL` on `apex-iron-web` → `https://<your-api-url>/api/v1` (then trigger a manual redeploy of `apex-iron-web`)
    - `FRONTEND_BASE_URL` and `CORS_ORIGINS` on `apex-iron-api` → `https://<your-web-url>`
@@ -125,7 +125,7 @@ Copy `backend/.env.example` to `backend/.env`:
 
 ```bash
 cp backend/.env.example backend/.env
-# Edit backend/.env with PostgreSQL, SECRET_KEY, CORS_ORIGINS, FRONTEND_BASE_URL, and Razorpay keys
+# Edit backend/.env with PostgreSQL, REDIS_URL, SECRET_KEY, CORS_ORIGINS, and FRONTEND_BASE_URL
 docker compose up -d --build
 docker compose exec backend python -m app.services.seed
 ```
@@ -134,4 +134,3 @@ Suggested production domain layout:
 - `www.yourgymdomain.com` — Customer Portal
 - `admin.yourgymdomain.com` — Admin Portal (routing to `/admin`)
 - `api.yourgymdomain.com` — FastAPI Backend
-- Register webhook URL: `https://api.yourgymdomain.com/api/v1/webhooks/razorpay`

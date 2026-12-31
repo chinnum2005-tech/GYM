@@ -49,7 +49,11 @@ app.add_middleware(
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Razorpay-Signature", "X-Razorpay-Event-Id"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Requested-With",
+    ],
 )
 
 
@@ -60,6 +64,20 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data: blob: https://images.unsplash.com; "
+        "connect-src 'self'; "
+        "frame-src https://www.google.com; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
     if settings.ENVIRONMENT.lower() == "production":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -76,6 +94,8 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
 
 @app.get("/health", tags=["Health"])
 def health_check():
+    from app.core.rate_limit import is_strict_distributed, rate_limiter
+
     db_ok = True
     try:
         with engine.connect() as conn:
@@ -83,17 +103,26 @@ def health_check():
     except Exception:
         logger.exception("Health check database ping failed")
         db_ok = False
-    if not db_ok:
+
+    redis_ok, redis_status = rate_limiter.ping()
+    redis_required = is_strict_distributed() or bool(get_settings().REDIS_URL.strip())
+    healthy = db_ok and (redis_ok if redis_required else True)
+
+    if not healthy:
         return JSONResponse(
             status_code=503,
-            content={"status": "degraded", "database": "unreachable"},
+            content={
+                "status": "degraded",
+                "database": "connected" if db_ok else "unreachable",
+                "redis": redis_status,
+            },
         )
     return {
         "status": "ok",
         "database": "connected",
+        "redis": redis_status,
         "app": settings.APP_NAME,
         "environment": settings.ENVIRONMENT,
-        "razorpay_configured": settings.razorpay_enabled,
     }
 
 

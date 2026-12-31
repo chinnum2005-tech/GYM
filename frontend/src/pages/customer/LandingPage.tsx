@@ -5,9 +5,10 @@ import {
   Check,
   Clock,
   Dumbbell,
+  Mail,
   MapPin,
   Phone,
-  Mail,
+  QrCode,
   ShieldCheck,
   Sparkles,
   Zap,
@@ -34,6 +35,13 @@ const GALLERY = [
   },
 ]
 
+const HOW_IT_WORKS = [
+  { step: '01', title: 'Select a Plan', desc: 'Explore live pricing and submit your membership payment request in seconds.' },
+  { step: '02', title: 'Pay via UPI QR', desc: 'Receive the official owner UPI QR code directly inside your member portal.' },
+  { step: '03', title: 'Upload Proof', desc: 'Attach your screenshot or UTR reference for fast, direct owner verification.' },
+  { step: '04', title: 'Start Training', desc: 'Unlock your digital QR membership pass and full dashboard once approved.' },
+]
+
 export const LandingPage: React.FC = () => {
   const { data: gym } = usePublicSettings()
   const { data: plans } = usePublicPlans()
@@ -46,33 +54,42 @@ export const LandingPage: React.FC = () => {
   }
 
   return (
-    <div>
-      {/* Hero */}
-      <section className="relative overflow-hidden border-b border-line">
+    <div className="space-y-4">
+      {/* Premium Hero Section */}
+      <section className="relative overflow-hidden border-b border-line/70">
         <div
-          className="absolute inset-0 bg-cover bg-center opacity-30"
+          className="absolute inset-0 bg-cover bg-center opacity-20 dark:opacity-30 transition-opacity duration-300"
           style={{
             backgroundImage:
               "url('https://images.unsplash.com/photo-1517836357463-d25dfeac3438?auto=format&fit=crop&w=1800&q=80')",
           }}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-obsidian via-obsidian/80 to-obsidian/40" />
+        <div
+          className="absolute inset-0"
+          style={{
+            background:
+              'linear-gradient(180deg, rgb(var(--bg-base-rgb) / 0.45) 0%, rgb(var(--bg-base-rgb) / 0.85) 70%, rgb(var(--bg-base-rgb)) 100%)',
+          }}
+        />
 
-        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-24 sm:py-32 lg:py-40">
-          <div className="max-w-3xl space-y-6">
-            <span className="inline-flex items-center gap-2 rounded-full bg-accent/15 border border-accent/30 px-3.5 py-1.5 text-xs font-semibold text-accent tracking-wide">
-              <Sparkles className="h-3.5 w-3.5" /> {gym?.city || 'Performance Fitness Club'}
+        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 sm:py-28 lg:py-36">
+          <div className="max-w-3xl space-y-6 animate-fade-up">
+            <span className="inline-flex items-center gap-2 rounded-full btn-soft-themed px-4 py-1.5 text-xs font-semibold tracking-wide">
+              <Sparkles className="h-3.5 w-3.5" /> {gym?.gym_name || 'MD Fitness'} • {gym?.city || 'Performance Club'}
             </span>
-            <h1 className="text-4xl sm:text-6xl lg:text-7xl font-display font-bold leading-[1.03] tracking-tight text-white">
-              {gym?.tagline || 'Forge Strength. Own Every Rep.'}
+
+            <h1 className="text-4xl sm:text-6xl lg:text-[68px] font-display font-extrabold leading-[1.04] tracking-tight text-fg">
+              Elevate your <span className="accent-gradient-text">strength</span> &amp; everyday vitality.
             </h1>
+
             <p className="text-base sm:text-lg text-muted max-w-2xl leading-relaxed">
               {gym?.about_text ||
-                'Join a focused, high-performance training facility. Choose a plan online, pay securely or at the desk, and get your digital membership pass instantly upon confirmation.'}
+                'A thoughtfully designed fitness studio with modern strength hardware, cardio bays, and effortless owner-verified UPI QR membership management.'}
             </p>
+
             <div className="flex flex-wrap gap-3 pt-2">
               <Link to="/plans">
-                <Button size="lg">
+                <Button size="lg" variant="primary">
                   Explore Plans <ArrowRight className="h-4 w-4" />
                 </Button>
               </Link>
@@ -82,89 +99,146 @@ export const LandingPage: React.FC = () => {
                 </Button>
               </Link>
             </div>
-            <div className="pt-6 flex flex-wrap gap-6 text-xs text-muted">
-              <span className="flex items-center gap-2"><Zap className="h-4 w-4 text-accent" /> Live Database Pricing</span>
-              <span className="flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-accent" /> Instant Digital QR Pass</span>
-              <span className="flex items-center gap-2"><Dumbbell className="h-4 w-4 text-accent" /> Online & Pay-at-Gym Options</span>
-            </div>
-          </div>
-        </div>
-      </section>
 
-      {/* About */}
-      <section id="about" className="py-20 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-12 items-center">
-          <div className="space-y-5">
-            <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">About Our Gym</p>
-            <h2 className="text-3xl sm:text-4xl font-display font-bold text-white leading-tight">
-              Built for disciplined training, zero distractions.
-            </h2>
-            <p className="text-muted leading-relaxed">
-              {gym?.about_text ||
-                'We bring together elite strength equipment, conditioning space, and attentive coaching under one roof—backed by a seamless digital membership experience.'}
-            </p>
-            <div className="grid grid-cols-2 gap-4 pt-2">
+            <div className="pt-8 grid grid-cols-1 sm:grid-cols-3 gap-3 max-w-2xl">
               {[
-                { label: 'Single Dedicated Club', sub: 'Focused member experience' },
-                { label: 'Verified Payments', sub: 'Online Razorpay or Desk' },
-                { label: 'Digital Receipts', sub: 'Downloadable PDF anytime' },
-                { label: 'Smart Renewals', sub: 'Uninterrupted validity' },
-              ].map((item) => (
-                <div key={item.label} className="p-4 rounded-2xl bg-surface border border-line">
-                  <p className="text-sm font-semibold text-white">{item.label}</p>
-                  <p className="text-xs text-muted mt-1">{item.sub}</p>
+                { icon: Zap, label: 'Live Database Pricing', sub: 'Always transparent' },
+                { icon: QrCode, label: 'Direct UPI QR Flow', sub: 'Zero gateway fees' },
+                { icon: ShieldCheck, label: 'Digital Member Pass', sub: 'Verified QR check-in' },
+              ].map((t) => (
+                <div
+                  key={t.label}
+                  className="flex items-center gap-3 rounded-2xl surface-card border border-line/80 px-3.5 py-3"
+                >
+                  <span className="h-9 w-9 rounded-xl btn-soft-themed flex items-center justify-center shrink-0">
+                    <t.icon className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-fg truncate">{t.label}</p>
+                    <p className="text-[11px] text-muted truncate">{t.sub}</p>
+                  </div>
                 </div>
               ))}
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* About & Gallery */}
+      <section id="about" className="py-20 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-12 items-center">
+          <div className="space-y-6 animate-fade-up">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">About {gym?.gym_name || 'MD Fitness'}</p>
+              <h2 className="text-3xl sm:text-4xl font-display font-extrabold text-fg leading-tight mt-2">
+                Minimalist design. Serious training environment.
+              </h2>
+            </div>
+            <p className="text-muted leading-relaxed">
+              {gym?.about_text ||
+                'Everything inside our club is curated for focus—clean layouts, well-maintained competition equipment, and attentive personal guidance.'}
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+              {[
+                { label: 'Single Dedicated Club', sub: 'Focused community atmosphere' },
+                { label: 'Direct UPI QR', sub: 'Owner-verified activation' },
+                { label: 'Digital Receipts', sub: 'Downloadable PDF anytime' },
+                { label: 'Smart Renewals', sub: 'Seamless validity tracking' },
+              ].map((item) => (
+                <Card key={item.label} hoverable className="p-4">
+                  <p className="text-sm font-bold text-fg">{item.label}</p>
+                  <p className="text-xs text-muted mt-1">{item.sub}</p>
+                </Card>
+              ))}
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-4">
             {GALLERY.slice(0, 2).map((g) => (
-              <div key={g.title} className="overflow-hidden rounded-2xl border border-line bg-surface">
-                <img src={g.src} alt={g.title} className="h-56 w-full object-cover hover:scale-105 transition-transform duration-500" loading="lazy" />
-                <div className="p-3.5">
-                  <p className="text-sm font-semibold text-white">{g.title}</p>
-                  <p className="text-xs text-muted">{g.caption}</p>
+              <div key={g.title} className="group overflow-hidden rounded-3xl surface-card border border-line">
+                <div className="overflow-hidden h-52 sm:h-56">
+                  <img
+                    src={g.src}
+                    alt={g.title}
+                    className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                    loading="lazy"
+                  />
+                </div>
+                <div className="p-4">
+                  <p className="text-sm font-bold text-fg">{g.title}</p>
+                  <p className="text-xs text-muted mt-0.5">{g.caption}</p>
                 </div>
               </div>
             ))}
-            <div className="col-span-2 overflow-hidden rounded-2xl border border-line bg-surface">
-              <img src={GALLERY[2].src} alt={GALLERY[2].title} className="h-48 w-full object-cover hover:scale-105 transition-transform duration-500" loading="lazy" />
+            <div className="col-span-2 group overflow-hidden rounded-3xl surface-card border border-line">
+              <div className="overflow-hidden h-48">
+                <img
+                  src={GALLERY[2].src}
+                  alt={GALLERY[2].title}
+                  className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                  loading="lazy"
+                />
+              </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Live Plans */}
-      <section className="py-20 bg-[#0D0E11] border-y border-line">
+      {/* How It Works */}
+      <section className="py-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="text-center max-w-2xl mx-auto mb-10">
+          <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">Simple Onboarding</p>
+          <h2 className="text-3xl font-display font-extrabold text-fg mt-2">Join in 4 effortless steps</h2>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+          {HOW_IT_WORKS.map((item) => (
+            <Card key={item.step} hoverable className="p-6 space-y-3">
+              <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl btn-soft-themed font-mono text-xs font-bold">
+                {item.step}
+              </span>
+              <h3 className="text-base font-display font-bold text-fg">{item.title}</h3>
+              <p className="text-xs text-muted leading-relaxed">{item.desc}</p>
+            </Card>
+          ))}
+        </div>
+      </section>
+
+      {/* Membership Plans */}
+      <section className="py-20 border-y border-line/70 bg-surface/40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-12">
             <div>
               <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">Membership Plans</p>
-              <h2 className="text-3xl sm:text-4xl font-display font-bold text-white mt-2">Transparent, live pricing.</h2>
+              <h2 className="text-3xl sm:text-4xl font-display font-extrabold text-fg mt-2">
+                Transparent, live pricing.
+              </h2>
             </div>
-            <Link to="/plans" className="text-sm text-accent hover:underline flex items-center gap-1">
-              Compare all plans <ArrowRight className="h-4 w-4" />
+            <Link to="/plans">
+              <Button variant="soft" size="sm">
+                Compare all plans <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
             </Link>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
             {plans?.map((p) => (
               <Card
                 key={p.id}
+                hoverable
                 className={`p-6 flex flex-col justify-between relative ${
-                  p.is_featured ? 'border-accent/60 shadow-glow' : ''
+                  p.is_featured ? 'border-accent/60 ring-1 ring-accent/25' : ''
                 }`}
               >
                 {p.is_featured && (
-                  <span className="absolute -top-3 left-5 rounded-full bg-accent text-obsidian text-[10px] font-bold uppercase tracking-wider px-3 py-1">
-                    Most Popular
+                  <span className="absolute -top-3 left-5 rounded-full btn-primary-themed text-[10px] font-bold uppercase tracking-wider px-3.5 py-1">
+                    Recommended
                   </span>
                 )}
                 <div>
                   <div className="flex items-start justify-between gap-2">
-                    <h3 className="text-xl font-display font-bold text-white">{p.name}</h3>
+                    <h3 className="text-xl font-display font-extrabold text-fg">{p.name}</h3>
                     {p.discount_percentage > 0 && (
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                      <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 whitespace-nowrap">
                         {p.discount_percentage}% OFF
                       </span>
                     )}
@@ -172,7 +246,7 @@ export const LandingPage: React.FC = () => {
                   <p className="text-xs text-muted mt-1">{p.duration_days} Days Validity</p>
 
                   <div className="mt-5 flex items-baseline gap-2.5">
-                    <span className="text-3xl font-display font-bold text-accent tabular-nums">
+                    <span className="text-3xl font-display font-extrabold text-accent tabular-nums">
                       {formatINR(p.effective_price)}
                     </span>
                     {Number(p.discount_amount) > 0 && (
@@ -184,10 +258,12 @@ export const LandingPage: React.FC = () => {
 
                   <p className="text-xs text-muted mt-3 leading-relaxed">{p.description}</p>
 
-                  <ul className="mt-5 space-y-2.5 text-xs text-white/90">
+                  <ul className="mt-5 space-y-2.5 text-xs text-fg/90">
                     {p.facilities?.map((f, i) => (
-                      <li key={i} className="flex items-start gap-2">
-                        <Check className="h-4 w-4 text-accent shrink-0" />
+                      <li key={i} className="flex items-start gap-2.5">
+                        <span className="h-4 w-4 rounded-full bg-accent/15 text-accent flex items-center justify-center shrink-0 mt-0.5">
+                          <Check className="h-3 w-3" />
+                        </span>
                         <span>{f}</span>
                       </li>
                     ))}
@@ -195,11 +271,12 @@ export const LandingPage: React.FC = () => {
                 </div>
 
                 <Button
-                  className="w-full mt-6"
-                  variant={p.is_featured ? 'primary' : 'secondary'}
+                  className="w-full mt-7"
+                  variant={p.is_featured ? 'primary' : 'soft'}
                   onClick={() => navigate(`/submit-request?planId=${p.id}`)}
                 >
                   Request {p.name}
+                  <ArrowRight className="h-4 w-4" />
                 </Button>
               </Card>
             ))}
@@ -210,94 +287,96 @@ export const LandingPage: React.FC = () => {
       {/* Facilities */}
       <section id="facilities" className="py-20 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="max-w-2xl mb-10">
-          <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">Facilities & Amenities</p>
-          <h2 className="text-3xl sm:text-4xl font-display font-bold text-white mt-2">Everything you need under one roof.</h2>
+          <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">Facilities &amp; Amenities</p>
+          <h2 className="text-3xl sm:text-4xl font-display font-extrabold text-fg mt-2">
+            Everything you need under one roof.
+          </h2>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {(gym?.facilities || []).map((fac, idx) => (
-            <div key={idx} className="p-5 rounded-2xl bg-surface border border-line hover:border-accent/40 transition-colors flex items-center gap-3">
-              <div className="h-9 w-9 rounded-xl bg-accent/10 border border-accent/25 flex items-center justify-center text-accent shrink-0">
+            <Card key={idx} hoverable className="p-5 flex items-center gap-3.5">
+              <div className="h-10 w-10 rounded-xl btn-soft-themed flex items-center justify-center shrink-0">
                 <Dumbbell className="h-4 w-4" />
               </div>
-              <span className="text-sm font-medium text-white">{fac}</span>
-            </div>
+              <span className="text-sm font-semibold text-fg">{fac}</span>
+            </Card>
           ))}
         </div>
       </section>
 
       {/* Location & Hours */}
-      <section id="location" className="py-20 bg-[#0D0E11] border-t border-line">
+      <section id="location" className="py-20 border-t border-line/70">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-2 gap-10">
           <div className="space-y-6">
             <div>
               <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">Visit Us</p>
-              <h2 className="text-3xl font-display font-bold text-white mt-2">Location, Hours & Contact</h2>
+              <h2 className="text-3xl font-display font-extrabold text-fg mt-2">Location, Hours &amp; Contact</h2>
             </div>
 
             <div className="space-y-4 text-sm">
-              <div className="flex items-start gap-3">
-                <MapPin className="h-5 w-5 text-accent shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-white font-semibold">Address</p>
-                  <p className="text-muted">{gym?.address}, {gym?.city}</p>
+              {[
+                { icon: MapPin, title: 'Address', value: `${gym?.address || ''}${gym?.city ? `, ${gym.city}` : ''}` },
+                { icon: Phone, title: 'Phone', value: gym?.phone || '' },
+                { icon: Mail, title: 'Email', value: gym?.email || '' },
+              ].map((info) => (
+                <div key={info.title} className="flex items-start gap-3.5">
+                  <span className="h-9 w-9 rounded-xl btn-soft-themed flex items-center justify-center shrink-0">
+                    <info.icon className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <p className="text-fg font-bold">{info.title}</p>
+                    <p className="text-muted">{info.value}</p>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-start gap-3">
-                <Phone className="h-5 w-5 text-accent shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-white font-semibold">Phone</p>
-                  <p className="text-muted">{gym?.phone}</p>
-                </div>
-              </div>
-              <div className="flex items-start gap-3">
-                <Mail className="h-5 w-5 text-accent shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-white font-semibold">Email</p>
-                  <p className="text-muted">{gym?.email}</p>
-                </div>
-              </div>
+              ))}
             </div>
 
             <Card className="p-5">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white mb-3">
+              <div className="flex items-center gap-2 text-sm font-bold text-fg mb-3">
                 <Clock className="h-4 w-4 text-accent" /> Operating Hours
               </div>
-              <div className="space-y-2 text-sm">
+              <div className="space-y-2.5 text-sm">
                 {Object.entries(hours).map(([day, time]) => (
-                  <div key={day} className="flex justify-between gap-4 border-b border-line/50 pb-2 last:border-0 last:pb-0">
+                  <div key={day} className="flex justify-between gap-4 border-b border-line/60 pb-2 last:border-0 last:pb-0">
                     <span className="text-muted">{day}</span>
-                    <span className="text-white font-medium">{time}</span>
+                    <span className="text-fg font-semibold">{time}</span>
                   </div>
                 ))}
               </div>
             </Card>
           </div>
 
-          <div className="rounded-2xl overflow-hidden border border-line bg-surface min-h-[340px] flex flex-col">
+          <Card className="overflow-hidden min-h-[360px] flex flex-col">
             {gym?.google_maps_embed_url ? (
               <iframe
                 src={gym.google_maps_embed_url}
-                title="Gym Location Map"
-                className="w-full h-full min-h-[340px] border-0"
+                title="MD Fitness Location Map"
+                className="w-full h-full min-h-[360px] border-0"
                 loading="lazy"
                 referrerPolicy="no-referrer-when-downgrade"
               />
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-                <MapPin className="h-10 w-10 text-accent mb-3" />
-                <p className="text-base font-display font-semibold text-white">{gym?.gym_name}</p>
-                <p className="text-sm text-muted mt-1">{gym?.address}, {gym?.city}</p>
+                <span className="h-14 w-14 rounded-2xl btn-soft-themed flex items-center justify-center mb-4">
+                  <MapPin className="h-7 w-7" />
+                </span>
+                <p className="text-lg font-display font-bold text-fg">{gym?.gym_name || 'MD Fitness'}</p>
+                <p className="text-sm text-muted mt-1 max-w-sm">
+                  {gym?.address}{gym?.city ? `, ${gym.city}` : ''}
+                </p>
                 <a
                   href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${gym?.gym_name || ''} ${gym?.address || ''} ${gym?.city || ''}`)}`}
                   target="_blank"
                   rel="noreferrer"
-                  className="mt-5"
+                  className="mt-6"
                 >
-                  <Button variant="outline" size="sm">Open in Google Maps</Button>
+                  <Button variant="soft" size="md">
+                    Open in Google Maps <ArrowRight className="h-4 w-4" />
+                  </Button>
                 </a>
               </div>
             )}
-          </div>
+          </Card>
         </div>
       </section>
     </div>

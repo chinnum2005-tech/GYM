@@ -83,9 +83,9 @@ export const SubmitRequestPage: React.FC = () => {
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-12 space-y-6">
       <div>
         <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">Membership Application</p>
-        <h1 className="text-3xl font-display font-bold text-white mt-1">Submit Membership Request</h1>
+        <h1 className="text-3xl font-display font-bold text-white mt-1">Submit Payment Request</h1>
         <p className="text-sm text-muted mt-1">
-          Our admin team reviews every request before issuing a secure Razorpay payment link. Submitting a request does not charge you or activate membership yet.
+          Our owner reviews every request and shares the official MD Fitness UPI QR code. Submitting a request does not charge you or activate membership yet.
         </p>
       </div>
 
@@ -187,7 +187,7 @@ export const SubmitRequestPage: React.FC = () => {
             <div className="flex items-start gap-2 text-[11px] text-muted">
               <ShieldCheck className="h-4 w-4 text-accent shrink-0 mt-0.5" />
               <span>
-                After approval, we will send a unique Razorpay payment link. Member access activates once payment is verified and confirmed by an admin.
+                After you submit, the MD Fitness owner will share their UPI QR code so you can pay directly and upload proof. Member access activates only after the owner verifies your transaction.
               </span>
             </div>
           </Card>

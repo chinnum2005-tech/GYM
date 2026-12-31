@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, Save, ShieldCheck, AlertTriangle } from 'lucide-react'
+import { CheckCircle2, QrCode, Save, Upload } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
 import { useToast } from '../../context/ToastContext'
 import { Button, Card, Input, LoadingScreen, Select, Textarea } from '../../components/ui'
@@ -16,13 +16,64 @@ export const AdminSettings: React.FC = () => {
 
   const [form, setForm] = useState<Partial<GymSettings>>({})
   const [facilitiesText, setFacilitiesText] = useState('')
+  const [qrFile, setQrFile] = useState<File | null>(null)
+  const [upiId, setUpiId] = useState('')
+  const [upiPayee, setUpiPayee] = useState('')
+  const [qrPreviewUrl, setQrPreviewUrl] = useState<string | null>(null)
 
   useEffect(() => {
     if (data) {
       setForm(data)
       setFacilitiesText((data.facilities || []).join('\n'))
+      setUpiId(data.upi_id || '')
+      setUpiPayee(data.upi_payee_name || data.gym_name || '')
     }
   }, [data])
+
+  // Load authenticated QR preview blob when configured
+  useEffect(() => {
+    let active = true
+    let objectUrl: string | null = null
+    if (data?.upi_qr_configured) {
+      api
+        .get('/admin/settings/upi-qr', { responseType: 'blob' })
+        .then((resp) => {
+          if (!active) return
+          objectUrl = URL.createObjectURL(resp.data)
+          setQrPreviewUrl(objectUrl)
+        })
+        .catch(() => {
+          if (active) setQrPreviewUrl(null)
+        })
+    } else {
+      setQrPreviewUrl(null)
+    }
+    return () => {
+      active = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [data?.upi_qr_configured, data?.upi_qr_updated_at])
+
+  const uploadQrMut = useMutation({
+    mutationFn: async () => {
+      if (!qrFile) throw new Error('Choose a PNG, JPEG, or WEBP QR image first.')
+      const fd = new FormData()
+      fd.append('file', qrFile)
+      fd.append('upi_id', upiId.trim())
+      fd.append('upi_payee_name', upiPayee.trim())
+      const { data: updated } = await api.post<GymSettings>('/admin/settings/upi-qr', fd, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+      return updated
+    },
+    onSuccess: () => {
+      setQrFile(null)
+      toast.success('UPI QR code uploaded and saved securely.')
+      qc.invalidateQueries({ queryKey: ['admin-settings'] })
+      qc.invalidateQueries({ queryKey: ['settings-public'] })
+    },
+    onError: (err) => toast.error(extractErrorMessage(err)),
+  })
 
   const saveMut = useMutation({
     mutationFn: async () => {
@@ -39,6 +90,8 @@ export const AdminSettings: React.FC = () => {
         facilities: facilitiesText.split('\n').map((s) => s.trim()).filter(Boolean),
         upi_instructions: form.upi_instructions,
         cash_instructions: form.cash_instructions,
+        upi_id: upiId.trim() || null,
+        upi_payee_name: upiPayee.trim() || null,
         renewal_policy: form.renewal_policy,
         tax_enabled: form.tax_enabled,
         tax_name: form.tax_name,
@@ -48,7 +101,7 @@ export const AdminSettings: React.FC = () => {
       return (await api.put<GymSettings>('/admin/settings', payload)).data
     },
     onSuccess: () => {
-      toast.success('Gym settings saved & synced to Customer Portal.')
+      toast.success('Gym settings saved & synced to Member Portal.')
       qc.invalidateQueries({ queryKey: ['admin-settings'] })
       qc.invalidateQueries({ queryKey: ['settings-public'] })
     },
@@ -61,28 +114,88 @@ export const AdminSettings: React.FC = () => {
     <div className="max-w-4xl space-y-6">
       <div>
         <h1 className="text-2xl font-display font-bold text-white">Gym Settings</h1>
-        <p className="text-sm text-muted mt-0.5">Configure branding, location, offline payment instructions, tax, and renewal rules.</p>
+        <p className="text-sm text-muted mt-0.5">
+          Manage branding, Owner UPI QR code for manual payments, policies, and location.
+        </p>
       </div>
 
-      <Card className="p-5 flex items-center justify-between gap-4 border-accent/20">
-        <div className="flex items-start gap-3">
-          {data.online_payment_enabled ? (
-            <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
+      {/* Owner UPI QR Code Upload Card */}
+      <Card className="p-6 space-y-5 border-accent/25">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <QrCode className="h-5 w-5 text-accent shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-base font-display font-semibold text-white">
+                Owner UPI QR Code (Direct Manual Payments)
+              </h3>
+              <p className="text-xs text-muted mt-0.5">
+                Upload the gym owner&apos;s UPI QR code (PNG, JPEG, or WEBP, max 5 MB). It is only shared with members when you approve &amp; send it from Payment Requests.
+              </p>
+            </div>
+          </div>
+          {data.upi_qr_configured ? (
+            <span className="inline-flex items-center gap-1.5 text-xs text-emerald-400 font-semibold px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30">
+              <CheckCircle2 className="h-3.5 w-3.5" /> QR Uploaded
+            </span>
           ) : (
-            <AlertTriangle className="h-5 w-5 text-amber-300 shrink-0 mt-0.5" />
+            <span className="text-xs text-amber-300 font-semibold px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30">
+              Not Uploaded Yet
+            </span>
           )}
-          <div>
-            <p className="text-sm font-semibold text-white">
-              Razorpay Online Payments: {data.online_payment_enabled ? 'Configured' : 'Not Configured'}
-            </p>
-            <p className="text-xs text-muted mt-0.5">
-              {data.online_payment_enabled
-                ? `Active Key ID: ${data.razorpay_key_id} (secret keys are never exposed to the frontend).`
-                : 'Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET in backend/.env to enable online payments.'}
-            </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-start">
+          <div className="flex flex-col items-center justify-center rounded-xl border border-line bg-obsidian/70 p-4 min-h-[190px]">
+            {qrPreviewUrl ? (
+              <img
+                src={qrPreviewUrl}
+                alt="Owner UPI QR Code"
+                className="max-h-44 rounded-lg bg-white p-2 object-contain"
+              />
+            ) : (
+              <div className="text-center text-muted text-xs space-y-2">
+                <QrCode className="h-10 w-10 mx-auto opacity-40" />
+                <p>No QR code uploaded</p>
+              </div>
+            )}
+          </div>
+
+          <div className="md:col-span-2 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Input
+                label="UPI ID (optional display)"
+                placeholder="mdfitness@okaxis"
+                value={upiId}
+                onChange={(e) => setUpiId(e.target.value)}
+              />
+              <Input
+                label="Payee Name"
+                placeholder="MD Fitness"
+                value={upiPayee}
+                onChange={(e) => setUpiPayee(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-muted mb-1.5">
+                Upload / Replace QR Image (PNG, JPEG, WEBP — max 5 MB)
+              </label>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={(e) => setQrFile(e.target.files?.[0] || null)}
+                className="block w-full text-xs text-muted file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-accent file:text-obsidian hover:file:bg-accent/90 cursor-pointer"
+              />
+            </div>
+            <Button
+              type="button"
+              onClick={() => uploadQrMut.mutate()}
+              loading={uploadQrMut.isPending}
+              disabled={!qrFile}
+            >
+              <Upload className="h-4 w-4" /> Upload UPI QR Code
+            </Button>
           </div>
         </div>
-        <ShieldCheck className="h-5 w-5 text-accent shrink-0" />
       </Card>
 
       <form
@@ -126,7 +239,7 @@ export const AdminSettings: React.FC = () => {
               onChange={(e) => setForm({ ...form, renewal_policy: e.target.value as RenewalPolicy })}
             >
               <option value="STACK_AFTER_EXPIRY">Extend after current expiry date</option>
-              <option value="START_ON_PAYMENT">Start immediately on payment</option>
+              <option value="START_ON_PAYMENT">Start immediately on approval</option>
             </Select>
             <div className="flex items-end gap-4 pb-2">
               <label className="flex items-center gap-2 text-xs cursor-pointer">
@@ -155,8 +268,8 @@ export const AdminSettings: React.FC = () => {
               </>
             )}
           </div>
+          <Textarea label="UPI QR Payment Instructions" rows={2} value={form.upi_instructions || ''} onChange={(e) => setForm({ ...form, upi_instructions: e.target.value })} />
           <Textarea label="Cash at Gym Instructions" rows={2} value={form.cash_instructions || ''} onChange={(e) => setForm({ ...form, cash_instructions: e.target.value })} />
-          <Textarea label="UPI at Gym Instructions" rows={2} value={form.upi_instructions || ''} onChange={(e) => setForm({ ...form, upi_instructions: e.target.value })} />
         </Card>
 
         <Button type="submit" size="lg" loading={saveMut.isPending}>

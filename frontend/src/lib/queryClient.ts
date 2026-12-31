@@ -54,8 +54,15 @@ export function useRealtimeSync() {
         es.addEventListener('membership_request_updated', () => {
           queryClient.invalidateQueries({ queryKey: ['admin-dashboard'] })
           queryClient.invalidateQueries({ queryKey: ['admin-membership-requests'] })
+          queryClient.invalidateQueries({ queryKey: ['admin-notifications'] })
+          queryClient.invalidateQueries({ queryKey: ['notifications'] })
           queryClient.invalidateQueries({ queryKey: ['my-membership-requests'] })
           queryClient.invalidateQueries({ queryKey: ['my-access-status'] })
+          queryClient.invalidateQueries({ queryKey: ['access-status'] })
+        })
+        es.addEventListener('dashboard_updated', () => {
+          queryClient.invalidateQueries({ queryKey: ['admin-dashboard'] })
+          queryClient.invalidateQueries({ queryKey: ['admin-notifications'] })
         })
         es.addEventListener('staff_updated', () => {
           queryClient.invalidateQueries({ queryKey: ['admin-staff'] })

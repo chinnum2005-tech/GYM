@@ -27,8 +27,10 @@ class GymSettingsPublic(BaseModel):
     tax_rate: Decimal
     allow_coupon_stacking: bool
     currency_symbol: str
-    online_payment_enabled: bool
-    razorpay_key_id: str | None = None
+    upi_id: str | None = None
+    upi_payee_name: str | None = None
+    upi_qr_configured: bool = False
+    upi_qr_updated_at: datetime | None = None
 
 
 class GymSettingsUpdate(BaseModel):
@@ -46,6 +48,8 @@ class GymSettingsUpdate(BaseModel):
     facilities: list[str] | None = None
     upi_instructions: str | None = None
     cash_instructions: str | None = None
+    upi_id: str | None = Field(default=None, max_length=120)
+    upi_payee_name: str | None = Field(default=None, max_length=150)
     renewal_policy: RenewalPolicy | None = None
     tax_enabled: bool | None = None
     tax_name: str | None = Field(default=None, max_length=40)

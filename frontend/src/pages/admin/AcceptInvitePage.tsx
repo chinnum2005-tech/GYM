@@ -49,7 +49,9 @@ export const AcceptInvitePage: React.FC = () => {
         password,
         phone: phone.trim() || undefined,
       })
-      setStoredTokens(data.access_token, data.refresh_token)
+      if (data.access_token) {
+        setStoredTokens(data.access_token)
+      }
       await refreshUser()
       toast.success('Staff account activated! Welcome to the Admin Console.')
       navigate('/admin')
@@ -64,7 +66,7 @@ export const AcceptInvitePage: React.FC = () => {
     <div className="min-h-screen bg-obsidian flex items-center justify-center p-4">
       <div className="w-full max-w-md space-y-6">
         <div className="flex flex-col items-center text-center">
-          <Logo name="Apex Iron Gym" subtitle="Staff Invitation" />
+          <Logo name="MD Fitness" subtitle="Staff Invitation" />
         </div>
 
         <Card className="p-6 sm:p-8">

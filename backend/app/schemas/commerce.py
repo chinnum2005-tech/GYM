@@ -63,32 +63,6 @@ class RegistrationResponse(BaseModel):
     updated_at: datetime
 
 
-class CreateOrderRequest(BaseModel):
-    registration_id: UUID
-    idempotency_key: str | None = Field(default=None, max_length=120)
-
-
-class CreateOrderResponse(BaseModel):
-    payment_id: UUID
-    receipt_number: str
-    razorpay_order_id: str
-    razorpay_key_id: str
-    amount_paise: int
-    amount: Decimal
-    currency: str
-    customer_name: str
-    customer_email: str
-    customer_phone: str
-    plan_name: str
-
-
-class VerifyPaymentRequest(BaseModel):
-    payment_id: UUID
-    razorpay_order_id: str
-    razorpay_payment_id: str
-    razorpay_signature: str
-
-
 class OfflinePaymentRequest(BaseModel):
     registration_id: UUID
     payment_method: PaymentMethod

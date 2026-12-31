@@ -1,55 +1,90 @@
-"""Customer & Admin routes for Membership Requests and Payment Links."""
+"""Customer & Admin routes for manual UPI QR-code payment requests."""
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.events import event_broker
 from app.core.rate_limit import client_ip
-from app.core.security import get_active_membership, require_customer, require_permission, utcnow
-from app.models.entities import (
-    MembershipRequest,
-    Payment,
-    PaymentLink,
-    User,
+from app.core.security import (
+    get_active_membership,
+    get_current_user,
+    get_user_permissions,
+    require_customer,
+    require_permission,
+    utcnow,
 )
+from app.core.uploads import read_stored_image, save_validated_image
+from app.models.entities import MembershipRequest, Payment, User
 from app.models.enums import (
     MembershipRequestStatus,
     NotificationType,
     PaymentConfirmationStatus,
-    PaymentLinkStatus,
     PaymentMethod,
     PaymentStatus,
     UserRole,
 )
 from app.schemas.requests import (
+    ApprovePaymentRequest,
     ConfirmRequestPaymentRequest,
     CustomerAccessStatusResponse,
+    MarkUnderReviewRequest,
     MembershipRequestAssign,
     MembershipRequestCreate,
     MembershipRequestReject,
     MembershipRequestResponse,
-    PaymentLinkCreateRequest,
-    PaymentLinkResponse,
     RecordOfflineRequestPayment,
+    SendQrRequest,
 )
 from app.services.audit import record_audit_log
 from app.services.membership_request_service import (
     _notify_admins,
-    cancel_payment_link,
-    confirm_request_payment_and_activate,
-    generate_razorpay_payment_link,
+    approve_request_payment_and_activate,
+    mark_request_under_review,
+    reject_request_payment,
+    send_upi_qr_for_request,
     serialize_membership_request,
-    serialize_payment_link,
+    submit_payment_proof,
 )
 from app.services.membership_service import generate_code, sync_expired_memberships
 from app.services.notification_service import create_notification
 from app.services.pricing import calculate_price_breakdown, money
 
-router = APIRouter(tags=["Membership Requests & Payment Links"])
+router = APIRouter(tags=["Payment Requests & Manual UPI QR"])
+
+_OPEN_STATUSES = (
+    MembershipRequestStatus.REQUESTED,
+    MembershipRequestStatus.QR_SENT,
+    MembershipRequestStatus.PAYMENT_SUBMITTED,
+    MembershipRequestStatus.UNDER_REVIEW,
+)
+
+
+def _private_image_response(data: bytes, mime: str, filename: str) -> Response:
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'inline; filename="{filename}"',
+        },
+    )
+
+
+def _ensure_can_view_request(db: Session, user: User, mreq: MembershipRequest) -> None:
+    if user.role == UserRole.OWNER:
+        return
+    if user.role == UserRole.CUSTOMER:
+        if mreq.customer_id != user.id:
+            raise HTTPException(status_code=403, detail="Access denied.")
+        return
+    perms = get_user_permissions(db, user)
+    if not any(p in perms for p in ("view_membership_requests", "view_payments", "confirm_payments", "send_payment_links")):
+        raise HTTPException(status_code=403, detail="Permission denied.")
 
 
 # ---------------------------------------------------------------------------
@@ -76,28 +111,18 @@ def get_my_access_status(
             active_membership_number=active.membership_number,
             active_plan_name=active.plan_name_snapshot,
             active_expiry=active.end_date,
-            latest_request=serialize_membership_request(latest_req) if latest_req else None,
+            latest_request=serialize_membership_request(latest_req, db) if latest_req else None,
             can_access_dashboard=True,
             can_submit_request=True,
         )
 
     stage = latest_req.status.value if latest_req else "REGISTERED"
-    # Allow submitting a fresh request only if no open in-progress request exists
-    has_open_req = bool(
-        latest_req
-        and latest_req.status
-        in (
-            MembershipRequestStatus.PENDING_ADMIN_REVIEW,
-            MembershipRequestStatus.APPROVED,
-            MembershipRequestStatus.PAYMENT_LINK_SENT,
-            MembershipRequestStatus.PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION,
-        )
-    )
+    has_open_req = bool(latest_req and latest_req.status in _OPEN_STATUSES)
     return CustomerAccessStatusResponse(
         access_stage=stage,
         has_active_membership=False,
         membership_status="NONE",
-        latest_request=serialize_membership_request(latest_req) if latest_req else None,
+        latest_request=serialize_membership_request(latest_req, db) if latest_req else None,
         can_access_dashboard=False,
         can_submit_request=not has_open_req,
     )
@@ -110,27 +135,18 @@ def submit_membership_request(
     user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
-    # Prevent duplicate open requests from same customer
     open_req = db.scalar(
         select(MembershipRequest).where(
             MembershipRequest.customer_id == user.id,
-            MembershipRequest.status.in_(
-                [
-                    MembershipRequestStatus.PENDING_ADMIN_REVIEW,
-                    MembershipRequestStatus.APPROVED,
-                    MembershipRequestStatus.PAYMENT_LINK_SENT,
-                    MembershipRequestStatus.PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION,
-                ]
-            ),
+            MembershipRequest.status.in_(_OPEN_STATUSES),
         )
     )
     if open_req is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"You already have an active request ({open_req.request_number}) with status {open_req.status.value}.",
+            detail=f"You already have an active payment request ({open_req.request_number}) with status {open_req.status.value}.",
         )
 
-    # Authoritative backend pricing & coupon calculation
     bd = calculate_price_breakdown(
         db,
         plan_id=payload.plan_id,
@@ -140,7 +156,7 @@ def submit_membership_request(
     )
 
     mreq = MembershipRequest(
-        request_number=generate_code("AIG"),
+        request_number=generate_code("MDF"),
         customer_id=user.id,
         plan_id=bd.plan.id,
         plan_name_snapshot=bd.plan.name,
@@ -152,7 +168,7 @@ def submit_membership_request(
         final_amount=bd.final_amount,
         coupon_id=bd.coupon.id if bd.coupon else None,
         coupon_code_snapshot=bd.coupon.code if bd.coupon else None,
-        status=MembershipRequestStatus.PENDING_ADMIN_REVIEW,
+        status=MembershipRequestStatus.REQUESTED,
         notes=payload.notes.strip() if payload.notes else None,
     )
     db.add(mreq)
@@ -161,39 +177,40 @@ def submit_membership_request(
     cust_name = user.customer_profile.full_name if user.customer_profile else user.email
     _notify_admins(
         db,
-        title="New Membership Request",
-        message=f"{cust_name} requested {bd.plan.name} ({mreq.request_number}) for ₹{mreq.final_amount}.",
+        title="New Payment Request",
+        message=f"{cust_name} submitted a payment request ({mreq.request_number}) for {bd.plan.name} — ₹{mreq.final_amount}.",
         metadata={"request_id": str(mreq.id), "request_number": mreq.request_number},
     )
     create_notification(
         db,
         user_id=user.id,
-        title="Membership Request Submitted",
+        title="Payment Request Submitted",
         message=(
-            f"Your request {mreq.request_number} for {bd.plan.name} (₹{mreq.final_amount}) "
-            f"is awaiting admin review. You will be notified once approved."
+            f"Your payment request {mreq.request_number} for {bd.plan.name} (₹{mreq.final_amount}) "
+            f"has been received. MD Fitness will share the UPI QR code shortly."
         ),
-        notification_type=NotificationType.MEMBERSHIP,
+        notification_type=NotificationType.PAYMENT,
         metadata={"request_id": str(mreq.id), "request_number": mreq.request_number},
         email_to=user.email,
     )
     record_audit_log(
         db,
         actor=user,
-        action="SUBMIT_MEMBERSHIP_REQUEST",
+        action="SUBMIT_PAYMENT_REQUEST",
         entity_type="MembershipRequest",
         entity_id=mreq.id,
         new_value={
             "request_number": mreq.request_number,
             "plan": mreq.plan_name_snapshot,
             "final_amount": str(mreq.final_amount),
+            "status": mreq.status.value,
         },
         ip_address=client_ip(request),
     )
     db.commit()
     db.refresh(mreq)
     event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": mreq.status.value})
-    return serialize_membership_request(mreq)
+    return serialize_membership_request(mreq, db)
 
 
 @router.get("/membership-requests/me", response_model=list[MembershipRequestResponse])
@@ -206,31 +223,124 @@ def list_my_membership_requests(
         .where(MembershipRequest.customer_id == user.id)
         .order_by(MembershipRequest.created_at.desc())
     ).all()
-    return [serialize_membership_request(r) for r in rows]
+    return [serialize_membership_request(r, db) for r in rows]
 
 
-@router.post("/membership-requests/{request_id}/cancel", response_model=MembershipRequestResponse)
-def cancel_my_membership_request(
+@router.get("/membership-requests/{request_id}", response_model=MembershipRequestResponse)
+def get_membership_request_detail(
     request_id: UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    mreq = db.get(MembershipRequest, request_id)
+    if mreq is None:
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    _ensure_can_view_request(db, user, mreq)
+    return serialize_membership_request(mreq, db)
+
+
+@router.post("/membership-requests/{request_id}/submit-proof", response_model=MembershipRequestResponse)
+async def member_submit_payment_proof(
+    request_id: UUID,
+    request: Request,
+    payment_reference: str | None = Form(default=None),
+    proof_notes: str | None = Form(default=None),
+    screenshot: UploadFile | None = File(default=None),
     user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
     mreq = db.get(MembershipRequest, request_id)
     if mreq is None or mreq.customer_id != user.id:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+
+    shot_path: str | None = None
+    shot_mime: str | None = None
+    if screenshot is not None and screenshot.filename:
+        shot_path, shot_mime = await save_validated_image(screenshot, "proofs")
+
+    updated = submit_payment_proof(
+        db,
+        req=mreq,
+        customer=user,
+        payment_reference=payment_reference,
+        screenshot_path=shot_path,
+        screenshot_mime=shot_mime,
+        proof_notes=proof_notes,
+        ip_address=client_ip(request),
+    )
+    return serialize_membership_request(updated, db)
+
+
+@router.get("/membership-requests/{request_id}/qr-image")
+def get_request_qr_image(
+    request_id: UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    mreq = db.get(MembershipRequest, request_id)
+    if mreq is None:
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    _ensure_can_view_request(db, user, mreq)
+    if user.role == UserRole.CUSTOMER and mreq.status == MembershipRequestStatus.REQUESTED:
+        raise HTTPException(status_code=403, detail="QR code has not been shared yet.")
+    if not mreq.qr_snapshot_path:
+        raise HTTPException(status_code=404, detail="No QR code attached to this request.")
+    data, mime = read_stored_image(mreq.qr_snapshot_path)
+    ext = "png" if mime == "image/png" else ("webp" if mime == "image/webp" else "jpg")
+    return _private_image_response(data, mime, f"md-fitness-upi-qr.{ext}")
+
+
+@router.get("/membership-requests/{request_id}/screenshot")
+def get_request_screenshot(
+    request_id: UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    mreq = db.get(MembershipRequest, request_id)
+    if mreq is None:
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    _ensure_can_view_request(db, user, mreq)
+    if not mreq.screenshot_path:
+        raise HTTPException(status_code=404, detail="No payment screenshot uploaded for this request.")
+    data, mime = read_stored_image(mreq.screenshot_path)
+    ext = "png" if mime == "image/png" else ("webp" if mime == "image/webp" else "jpg")
+    return _private_image_response(data, mime, f"payment-proof-{mreq.request_number}.{ext}")
+
+
+@router.post("/membership-requests/{request_id}/cancel", response_model=MembershipRequestResponse)
+def cancel_my_membership_request(
+    request_id: UUID,
+    request: Request,
+    user: User = Depends(require_customer),
+    db: Session = Depends(get_db),
+):
+    mreq = db.get(MembershipRequest, request_id)
+    if mreq is None or mreq.customer_id != user.id:
+        raise HTTPException(status_code=404, detail="Payment request not found.")
     if mreq.status not in (
-        MembershipRequestStatus.PENDING_ADMIN_REVIEW,
-        MembershipRequestStatus.APPROVED,
+        MembershipRequestStatus.REQUESTED,
+        MembershipRequestStatus.QR_SENT,
     ):
         raise HTTPException(
             status_code=400,
-            detail="Only pending or approved requests without payment can be cancelled.",
+            detail="Only REQUESTED or QR_SENT requests without submitted proof can be cancelled.",
         )
+    prev = mreq.status.value
     mreq.status = MembershipRequestStatus.CANCELLED
+    record_audit_log(
+        db,
+        actor=user,
+        action="CANCEL_PAYMENT_REQUEST",
+        entity_type="MembershipRequest",
+        entity_id=mreq.id,
+        previous_value={"status": prev},
+        new_value={"status": "CANCELLED"},
+        ip_address=client_ip(request),
+    )
     db.commit()
     db.refresh(mreq)
     event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": "CANCELLED"})
-    return serialize_membership_request(mreq)
+    return serialize_membership_request(mreq, db)
 
 
 # ---------------------------------------------------------------------------
@@ -248,7 +358,7 @@ def admin_list_membership_requests(
         try:
             st = MembershipRequestStatus(status_filter.upper())
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid request status '{status_filter}'.") from exc
+            raise HTTPException(status_code=400, detail=f"Invalid payment request status '{status_filter}'.") from exc
         stmt = stmt.where(MembershipRequest.status == st)
     if search and search.strip():
         like = f"%{search.strip()}%"
@@ -256,12 +366,13 @@ def admin_list_membership_requests(
             or_(
                 MembershipRequest.request_number.ilike(like),
                 MembershipRequest.plan_name_snapshot.ilike(like),
+                MembershipRequest.payment_reference.ilike(like),
                 User.email.ilike(like),
                 User.phone.ilike(like),
             )
         )
     rows = db.scalars(stmt.order_by(MembershipRequest.created_at.desc()).limit(300)).all()
-    return [serialize_membership_request(r) for r in rows]
+    return [serialize_membership_request(r, db) for r in rows]
 
 
 @router.get("/admin/membership-requests/{request_id}", response_model=MembershipRequestResponse)
@@ -272,57 +383,75 @@ def admin_get_membership_request(
 ):
     mreq = db.get(MembershipRequest, request_id)
     if mreq is None:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
-    return serialize_membership_request(mreq)
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    return serialize_membership_request(mreq, db)
 
 
-@router.post("/admin/membership-requests/{request_id}/approve", response_model=MembershipRequestResponse)
-def admin_approve_request(
+@router.post("/admin/membership-requests/{request_id}/send-qr", response_model=MembershipRequestResponse)
+def admin_send_upi_qr(
     request_id: UUID,
+    payload: SendQrRequest,
     request: Request,
-    actor: User = Depends(require_permission("approve_membership_requests")),
+    actor: User = Depends(require_permission("send_payment_links")),
     db: Session = Depends(get_db),
 ):
     mreq = db.get(MembershipRequest, request_id)
     if mreq is None:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
-    if mreq.status != MembershipRequestStatus.PENDING_ADMIN_REVIEW:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Only PENDING_ADMIN_REVIEW requests can be approved (current: {mreq.status.value}).",
-        )
-    prev = mreq.status.value
-    mreq.status = MembershipRequestStatus.APPROVED
-    mreq.reviewed_by_id = actor.id
-    mreq.reviewed_at = utcnow()
-    mreq.rejection_reason = None
-
-    create_notification(
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    updated = send_upi_qr_for_request(
         db,
-        user_id=mreq.customer_id,
-        title="Membership Request Approved",
-        message=(
-            f"Your request {mreq.request_number} for {mreq.plan_name_snapshot} (₹{mreq.final_amount}) "
-            f"has been approved! Our team will send your payment link shortly."
-        ),
-        notification_type=NotificationType.MEMBERSHIP,
-        metadata={"request_id": str(mreq.id)},
-        email_to=mreq.customer.email if mreq.customer else None,
-    )
-    record_audit_log(
-        db,
+        req=mreq,
         actor=actor,
-        action="APPROVE_MEMBERSHIP_REQUEST",
-        entity_type="MembershipRequest",
-        entity_id=mreq.id,
-        previous_value={"status": prev},
-        new_value={"status": mreq.status.value, "request_number": mreq.request_number},
+        admin_notes=payload.admin_notes,
+        send_email=payload.send_email,
         ip_address=client_ip(request),
     )
-    db.commit()
-    db.refresh(mreq)
-    event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": mreq.status.value})
-    return serialize_membership_request(mreq)
+    return serialize_membership_request(updated, db)
+
+
+@router.post("/admin/membership-requests/{request_id}/under-review", response_model=MembershipRequestResponse)
+def admin_mark_under_review(
+    request_id: UUID,
+    payload: MarkUnderReviewRequest,
+    request: Request,
+    actor: User = Depends(require_permission("confirm_payments")),
+    db: Session = Depends(get_db),
+):
+    mreq = db.get(MembershipRequest, request_id)
+    if mreq is None:
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    updated = mark_request_under_review(
+        db,
+        req=mreq,
+        actor=actor,
+        admin_notes=payload.admin_notes,
+        ip_address=client_ip(request),
+    )
+    return serialize_membership_request(updated, db)
+
+
+@router.post("/admin/membership-requests/{request_id}/approve", response_model=MembershipRequestResponse)
+def admin_approve_payment_request(
+    request_id: UUID,
+    payload: ApprovePaymentRequest,
+    request: Request,
+    actor: User = Depends(require_permission("confirm_payments")),
+    db: Session = Depends(get_db),
+):
+    mreq = db.get(MembershipRequest, request_id)
+    if mreq is None:
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    updated, _membership, _payment = approve_request_payment_and_activate(
+        db,
+        req=mreq,
+        actor=actor,
+        payment_reference=payload.payment_reference,
+        payment_method=payload.payment_method,
+        admin_notes=payload.admin_notes,
+        verified_in_bank=payload.verified_in_bank,
+        ip_address=client_ip(request),
+    )
+    return serialize_membership_request(updated, db)
 
 
 @router.post("/admin/membership-requests/{request_id}/reject", response_model=MembershipRequestResponse)
@@ -335,38 +464,15 @@ def admin_reject_request(
 ):
     mreq = db.get(MembershipRequest, request_id)
     if mreq is None:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
-    if mreq.status in (MembershipRequestStatus.ACTIVATED, MembershipRequestStatus.CANCELLED):
-        raise HTTPException(status_code=400, detail=f"Cannot reject an {mreq.status.value.lower()} request.")
-    prev = mreq.status.value
-    mreq.status = MembershipRequestStatus.REJECTED
-    mreq.reviewed_by_id = actor.id
-    mreq.reviewed_at = utcnow()
-    mreq.rejection_reason = payload.reason.strip()
-
-    create_notification(
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    updated = reject_request_payment(
         db,
-        user_id=mreq.customer_id,
-        title="Membership Request Update",
-        message=f"Your request {mreq.request_number} was not approved. Reason: {mreq.rejection_reason}",
-        notification_type=NotificationType.MEMBERSHIP,
-        metadata={"request_id": str(mreq.id)},
-        email_to=mreq.customer.email if mreq.customer else None,
-    )
-    record_audit_log(
-        db,
+        req=mreq,
         actor=actor,
-        action="REJECT_MEMBERSHIP_REQUEST",
-        entity_type="MembershipRequest",
-        entity_id=mreq.id,
-        previous_value={"status": prev},
-        new_value={"status": "REJECTED", "reason": mreq.rejection_reason},
+        reason=payload.reason,
         ip_address=client_ip(request),
     )
-    db.commit()
-    db.refresh(mreq)
-    event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": "REJECTED"})
-    return serialize_membership_request(mreq)
+    return serialize_membership_request(updated, db)
 
 
 @router.post("/admin/membership-requests/{request_id}/assign", response_model=MembershipRequestResponse)
@@ -379,7 +485,7 @@ def admin_assign_request(
 ):
     mreq = db.get(MembershipRequest, request_id)
     if mreq is None:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
+        raise HTTPException(status_code=404, detail="Payment request not found.")
     if payload.staff_id is not None:
         staff = db.get(User, payload.staff_id)
         if staff is None or staff.role not in (UserRole.OWNER, UserRole.STAFF) or not staff.is_active:
@@ -388,7 +494,7 @@ def admin_assign_request(
     record_audit_log(
         db,
         actor=actor,
-        action="ASSIGN_MEMBERSHIP_REQUEST",
+        action="ASSIGN_PAYMENT_REQUEST",
         entity_type="MembershipRequest",
         entity_id=mreq.id,
         new_value={"assigned_staff_id": str(payload.staff_id) if payload.staff_id else None},
@@ -396,84 +502,7 @@ def admin_assign_request(
     )
     db.commit()
     db.refresh(mreq)
-    return serialize_membership_request(mreq)
-
-
-@router.post("/admin/membership-requests/{request_id}/payment-link", response_model=PaymentLinkResponse, status_code=status.HTTP_201_CREATED)
-def admin_generate_payment_link(
-    request_id: UUID,
-    payload: PaymentLinkCreateRequest,
-    request: Request,
-    actor: User = Depends(require_permission("send_payment_links")),
-    db: Session = Depends(get_db),
-):
-    mreq = db.get(MembershipRequest, request_id)
-    if mreq is None:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
-    pl = generate_razorpay_payment_link(
-        db,
-        req=mreq,
-        actor=actor,
-        expires_hours=payload.expires_hours,
-        notes=payload.notes,
-        send_email=payload.send_email,
-        ip_address=client_ip(request),
-    )
-    return serialize_payment_link(pl)
-
-
-@router.post("/admin/payment-links/{link_id}/resend", response_model=PaymentLinkResponse)
-def admin_resend_payment_link(
-    link_id: UUID,
-    request: Request,
-    actor: User = Depends(require_permission("send_payment_links")),
-    db: Session = Depends(get_db),
-):
-    pl = db.get(PaymentLink, link_id)
-    if pl is None:
-        raise HTTPException(status_code=404, detail="Payment link not found.")
-    if pl.status not in (PaymentLinkStatus.CREATED, PaymentLinkStatus.SENT):
-        raise HTTPException(status_code=400, detail=f"Cannot resend link in status {pl.status.value}.")
-
-    mreq = pl.membership_request
-    pl.status = PaymentLinkStatus.SENT
-    pl.sent_at = utcnow()
-    mreq.status = MembershipRequestStatus.PAYMENT_LINK_SENT
-    create_notification(
-        db,
-        user_id=mreq.customer_id,
-        title="Payment Link Reminder",
-        message=f"Complete payment of ₹{pl.amount} for {mreq.request_number} here: {pl.payment_url}",
-        notification_type=NotificationType.PAYMENT,
-        metadata={"request_id": str(mreq.id), "payment_url": pl.payment_url},
-        email_to=mreq.customer.email if mreq.customer else None,
-    )
-    record_audit_log(
-        db,
-        actor=actor,
-        action="RESEND_PAYMENT_LINK",
-        entity_type="PaymentLink",
-        entity_id=pl.id,
-        new_value={"request_number": mreq.request_number},
-        ip_address=client_ip(request),
-    )
-    db.commit()
-    db.refresh(pl)
-    return serialize_payment_link(pl)
-
-
-@router.post("/admin/payment-links/{link_id}/cancel", response_model=PaymentLinkResponse)
-def admin_cancel_payment_link(
-    link_id: UUID,
-    request: Request,
-    actor: User = Depends(require_permission("send_payment_links")),
-    db: Session = Depends(get_db),
-):
-    pl = db.get(PaymentLink, link_id)
-    if pl is None:
-        raise HTTPException(status_code=404, detail="Payment link not found.")
-    updated = cancel_payment_link(db, pl=pl, actor=actor, ip_address=client_ip(request))
-    return serialize_payment_link(updated)
+    return serialize_membership_request(mreq, db)
 
 
 @router.post("/admin/membership-requests/{request_id}/record-offline-payment", response_model=MembershipRequestResponse)
@@ -484,16 +513,17 @@ def admin_record_offline_for_request(
     actor: User = Depends(require_permission("confirm_payments")),
     db: Session = Depends(get_db),
 ):
-    if payload.payment_method not in (PaymentMethod.CASH_AT_GYM, PaymentMethod.UPI_AT_GYM):
-        raise HTTPException(status_code=400, detail="Use CASH_AT_GYM or UPI_AT_GYM for offline payments.")
+    if payload.payment_method not in (PaymentMethod.CASH_AT_GYM, PaymentMethod.UPI_AT_GYM, PaymentMethod.UPI_QR):
+        raise HTTPException(status_code=400, detail="Use UPI_QR, CASH_AT_GYM, or UPI_AT_GYM.")
     mreq = db.get(MembershipRequest, request_id)
     if mreq is None:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
+        raise HTTPException(status_code=404, detail="Payment request not found.")
     if mreq.status not in (
-        MembershipRequestStatus.APPROVED,
-        MembershipRequestStatus.PAYMENT_LINK_SENT,
+        MembershipRequestStatus.REQUESTED,
+        MembershipRequestStatus.QR_SENT,
+        MembershipRequestStatus.PAYMENT_SUBMITTED,
     ):
-        raise HTTPException(status_code=400, detail="Request must be approved before recording offline payment.")
+        raise HTTPException(status_code=400, detail="Cannot record offline payment in current status.")
 
     payment = Payment(
         receipt_number=generate_code("RCP"),
@@ -508,7 +538,9 @@ def admin_record_offline_for_request(
         confirmation_status=PaymentConfirmationStatus.AWAITING_ADMIN_CONFIRMATION,
     )
     db.add(payment)
-    mreq.status = MembershipRequestStatus.PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION
+    mreq.payment_reference = payment.offline_reference
+    mreq.proof_submitted_at = utcnow()
+    mreq.status = MembershipRequestStatus.PAYMENT_SUBMITTED
     record_audit_log(
         db,
         actor=actor,
@@ -525,7 +557,7 @@ def admin_record_offline_for_request(
     db.commit()
     db.refresh(mreq)
     event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": mreq.status.value})
-    return serialize_membership_request(mreq)
+    return serialize_membership_request(mreq, db)
 
 
 @router.post("/admin/membership-requests/{request_id}/confirm-payment", response_model=MembershipRequestResponse)
@@ -538,15 +570,15 @@ def admin_confirm_request_payment(
 ):
     mreq = db.get(MembershipRequest, request_id)
     if mreq is None:
-        raise HTTPException(status_code=404, detail="Membership request not found.")
-    updated, _membership, _payment = confirm_request_payment_and_activate(
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    updated, _membership, _payment = approve_request_payment_and_activate(
         db,
         req=mreq,
         actor=actor,
-        payment_id=payload.payment_id,
-        offline_reference=payload.offline_reference,
-        payment_method=payload.payment_method,
-        internal_notes=payload.internal_notes,
+        payment_reference=payload.offline_reference,
+        payment_method=payload.payment_method or PaymentMethod.UPI_QR,
+        admin_notes=payload.internal_notes,
+        verified_in_bank=payload.verified_in_bank,
         ip_address=client_ip(request),
     )
-    return serialize_membership_request(updated)
+    return serialize_membership_request(updated, db)

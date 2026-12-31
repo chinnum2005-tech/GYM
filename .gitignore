@@ -11,6 +11,9 @@ __pycache__/
 backend/.env
 frontend/.env
 
+# Private uploaded files (UPI QR codes & member payment screenshots)
+backend/uploads/
+
 # Node / Vite
 node_modules/
 frontend/dist/

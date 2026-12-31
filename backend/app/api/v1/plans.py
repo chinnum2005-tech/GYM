@@ -119,6 +119,8 @@ def get_public_gym_settings(db: Session = Depends(get_db)):
         tax_rate=money(gs.tax_rate),
         allow_coupon_stacking=gs.allow_coupon_stacking,
         currency_symbol=gs.currency_symbol,
-        online_payment_enabled=settings.razorpay_enabled,
-        razorpay_key_id=settings.RAZORPAY_KEY_ID if settings.razorpay_enabled else None,
+        upi_id=gs.upi_id,
+        upi_payee_name=gs.upi_payee_name or gs.gym_name,
+        upi_qr_configured=bool(gs.upi_qr_image_path),
+        upi_qr_updated_at=gs.upi_qr_updated_at,
     )

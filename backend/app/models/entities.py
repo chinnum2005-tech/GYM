@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -56,6 +57,15 @@ class TimestampMixin:
 # 1. users
 class User(Base, TimestampMixin):
     __tablename__ = "users"
+    __table_args__ = (
+        Index(
+            "uq_users_single_owner",
+            "role",
+            unique=True,
+            postgresql_where=text("role = 'OWNER'"),
+            sqlite_where=text("role = 'OWNER'"),
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
@@ -71,6 +81,16 @@ class User(Base, TimestampMixin):
     is_mobile_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_email_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Security hardening: instant JWT invalidation, brute-force lockout, mandatory Owner 2FA
+    token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_login_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    password_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    totp_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    totp_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     customer_profile: Mapped["CustomerProfile | None"] = relationship(
         back_populates="user", uselist=False, cascade="all, delete-orphan"
@@ -488,9 +508,9 @@ class GymSettings(Base, TimestampMixin):
     __tablename__ = "gym_settings"
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
-    gym_name: Mapped[str] = mapped_column(String(160), default="Apex Iron Gym", nullable=False)
+    gym_name: Mapped[str] = mapped_column(String(160), default="MD Fitness", nullable=False)
     tagline: Mapped[str] = mapped_column(
-        String(255), default="Forge Strength. Own Every Rep.", nullable=False
+        String(255), default="Train Hard. Live Strong.", nullable=False
     )
     about_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
     logo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -503,11 +523,15 @@ class GymSettings(Base, TimestampMixin):
     google_maps_embed_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     facilities: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     upi_instructions: Mapped[str] = mapped_column(
-        Text, default="Visit the front desk to complete UPI payment and receive confirmation.", nullable=False
+        Text, default="Scan the MD Fitness UPI QR code, pay the exact amount, and upload your screenshot or UTR reference.", nullable=False
     )
     cash_instructions: Mapped[str] = mapped_column(
-        Text, default="Visit the gym reception with your registration number to pay in cash.", nullable=False
+        Text, default="Visit the gym reception with your request number to pay in cash.", nullable=False
     )
+    upi_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    upi_payee_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    upi_qr_image_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    upi_qr_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     renewal_policy: Mapped[RenewalPolicy] = mapped_column(
         SAEnum(RenewalPolicy, name="renewal_policy", native_enum=False),
         default=RenewalPolicy.STACK_AFTER_EXPIRY,
@@ -553,6 +577,9 @@ class RefreshToken(Base):
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     token_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    family_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     replaced_by_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -698,7 +725,7 @@ class MembershipRequest(Base, TimestampMixin):
 
     status: Mapped[MembershipRequestStatus] = mapped_column(
         SAEnum(MembershipRequestStatus, name="membership_request_status", native_enum=False),
-        default=MembershipRequestStatus.PENDING_ADMIN_REVIEW,
+        default=MembershipRequestStatus.REQUESTED,
         nullable=False,
         index=True,
     )
@@ -712,11 +739,32 @@ class MembershipRequest(Base, TimestampMixin):
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Manual UPI QR payment workflow fields
+    qr_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    qr_sent_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    qr_snapshot_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    upi_id_snapshot: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    upi_payee_snapshot: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    screenshot_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    screenshot_mime: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    proof_submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    proof_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approved_by_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     customer: Mapped[User] = relationship(foreign_keys=[customer_id])
     plan: Mapped[MembershipPlan] = relationship()
     coupon: Mapped[Coupon | None] = relationship()
     assigned_staff: Mapped[User | None] = relationship(foreign_keys=[assigned_staff_id])
     reviewed_by: Mapped[User | None] = relationship(foreign_keys=[reviewed_by_id])
+    qr_sent_by: Mapped[User | None] = relationship(foreign_keys=[qr_sent_by_id])
+    approved_by: Mapped[User | None] = relationship(foreign_keys=[approved_by_id])
     payment_links: Mapped[list["PaymentLink"]] = relationship(
         back_populates="membership_request", order_by="desc(PaymentLink.created_at)"
     )
@@ -765,3 +813,53 @@ class PaymentLink(Base, TimestampMixin):
 
     membership_request: Mapped[MembershipRequest] = relationship(back_populates="payment_links")
     created_by: Mapped[User | None] = relationship(foreign_keys=[created_by_id])
+
+
+# 23. recovery_codes (single-use hashed 2FA recovery codes)
+class RecoveryCode(Base):
+    __tablename__ = "recovery_codes"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    code_hash: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+# 24. password_reset_tokens (cryptographically random 256-bit single-use hashed tokens)
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+# 25. contact_change_requests (verified email/mobile changes with re-auth)
+class ContactChangeRequest(Base):
+    __tablename__ = "contact_change_requests"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    field: Mapped[str] = mapped_column(String(16), nullable=False)  # 'email' or 'phone'
+    new_value: Mapped[str] = mapped_column(String(255), nullable=False)
+    code_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )

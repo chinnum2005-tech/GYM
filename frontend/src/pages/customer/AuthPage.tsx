@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { Eye, EyeOff } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
@@ -20,12 +21,14 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
   // Login
   const [identifier, setIdentifier] = useState('')
   const [password, setPassword] = useState('')
+  const [showPw, setShowPw] = useState(false)
 
   // Register
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [phone, setPhone] = useState('')
   const [regPassword, setRegPassword] = useState('')
+  const [showRegPw, setShowRegPw] = useState(false)
 
   // Reset Password via OTP
   const [resetTarget, setResetTarget] = useState('')
@@ -38,12 +41,12 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
     e.preventDefault()
     setLoading(true)
     try {
-      const u = await login(identifier, password, 'customer')
+      const res = await login(identifier, password, 'customer')
       toast.success('Welcome back!')
       if (rawRedirect !== '/dashboard') {
         navigate(redirectTo)
       } else {
-        navigate(u.has_active_membership ? '/dashboard' : '/application-status')
+        navigate(res.user?.has_active_membership ? '/dashboard' : '/application-status')
       }
     } catch (err) {
       toast.error(extractErrorMessage(err))
@@ -121,19 +124,21 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
         </div>
 
         <Card className="p-6 sm:p-8">
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-obsidian border border-line mb-6">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-surface-2 border border-line mb-6">
             <button
+              type="button"
               onClick={() => setMode('login')}
-              className={`py-2 text-xs font-semibold rounded-lg transition-colors ${
-                mode === 'login' ? 'bg-accent text-obsidian' : 'text-muted hover:text-white'
+              className={`py-2.5 text-xs font-bold rounded-xl transition-all duration-200 ${
+                mode === 'login' ? 'btn-primary-themed' : 'text-muted hover:text-fg'
               }`}
             >
               Sign In
             </button>
             <button
+              type="button"
               onClick={() => setMode('register')}
-              className={`py-2 text-xs font-semibold rounded-lg transition-colors ${
-                mode === 'register' ? 'bg-accent text-obsidian' : 'text-muted hover:text-white'
+              className={`py-2.5 text-xs font-bold rounded-xl transition-all duration-200 ${
+                mode === 'register' ? 'btn-primary-themed' : 'text-muted hover:text-fg'
               }`}
             >
               Register
@@ -141,7 +146,7 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
           </div>
 
           {mode === 'login' && (
-            <form onSubmit={handleLogin} className="space-y-4">
+            <form onSubmit={handleLogin} className="space-y-4 animate-fade-in">
               <Input
                 label="Email or Mobile Number"
                 placeholder="you@example.com or 9876543210"
@@ -149,21 +154,32 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
                 onChange={(e) => setIdentifier(e.target.value)}
                 required
               />
-              <Input
-                label="Password"
-                type="password"
-                placeholder="••••••••"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-              />
+              <div className="relative">
+                <Input
+                  label="Password"
+                  type={showPw ? 'text' : 'password'}
+                  placeholder="••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="pr-10"
+                  required
+                />
+                <button
+                  type="button"
+                  aria-label={showPw ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPw((v) => !v)}
+                  className="absolute right-3 top-[33px] text-muted hover:text-fg transition-colors"
+                >
+                  {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
               <Button type="submit" className="w-full" size="lg" loading={loading}>
                 Sign In
               </Button>
               <button
                 type="button"
                 onClick={() => setMode('reset')}
-                className="w-full text-center text-xs text-muted hover:text-accent transition-colors pt-1"
+                className="w-full text-center text-xs font-medium text-muted hover:text-accent transition-colors pt-1"
               >
                 Forgot password? Reset with OTP
               </button>
@@ -171,7 +187,7 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
           )}
 
           {mode === 'register' && (
-            <form onSubmit={handleRegister} className="space-y-4">
+            <form onSubmit={handleRegister} className="space-y-4 animate-fade-in">
               <Input
                 label="Full Name"
                 placeholder="Aarav Sharma"
@@ -194,15 +210,26 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
                 onChange={(e) => setPhone(e.target.value)}
                 required
               />
-              <Input
-                label="Password (min 8 characters)"
-                type="password"
-                minLength={8}
-                placeholder="Create a strong password"
-                value={regPassword}
-                onChange={(e) => setRegPassword(e.target.value)}
-                required
-              />
+              <div className="relative">
+                <Input
+                  label="Password (min 8 characters)"
+                  type={showRegPw ? 'text' : 'password'}
+                  minLength={8}
+                  placeholder="Create a strong password"
+                  value={regPassword}
+                  onChange={(e) => setRegPassword(e.target.value)}
+                  className="pr-10"
+                  required
+                />
+                <button
+                  type="button"
+                  aria-label={showRegPw ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowRegPw((v) => !v)}
+                  className="absolute right-3 top-[33px] text-muted hover:text-fg transition-colors"
+                >
+                  {showRegPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
               <Button type="submit" className="w-full" size="lg" loading={loading}>
                 Create Account
               </Button>

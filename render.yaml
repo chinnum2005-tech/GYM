@@ -2,6 +2,7 @@ databases:
   - name: apex-iron-db
     databaseName: gym_db
     user: gym_user
+    # NOTE: Upgrade from 'free' to a paid plan before public launch (free DB expires in 30 days & lacks backups/PITR).
     plan: free
 
 services:
@@ -20,7 +21,7 @@ services:
       - key: PYTHON_VERSION
         value: "3.11.9"
       - key: APP_NAME
-        value: "Apex Iron Gym"
+        value: "MD Fitness"
       - key: ENVIRONMENT
         value: "production"
       - key: DEBUG
@@ -29,8 +30,22 @@ services:
         value: "false"
       - key: COOKIE_SECURE
         value: "true"
+      # Cross-site Render origins (*.onrender.com) require SameSite=none with Secure=true.
+      # Switch to 'lax' when using a shared custom root domain (e.g. www.gym.com + api.gym.com).
+      - key: COOKIE_SAMESITE
+        value: "none"
+      - key: ENFORCE_OWNER_2FA
+        value: "true"
+      - key: JWT_ISSUER
+        value: "md-fitness-api"
+      - key: JWT_AUDIENCE
+        value: "md-fitness-clients"
       - key: OTP_DEV_LOG_ONLY
         value: "false"
+      - key: DISTRIBUTED_RATE_LIMITING
+        value: "true"
+      - key: REDIS_URL
+        sync: false
       - key: SECRET_KEY
         generateValue: true
       - key: DATABASE_URL
@@ -42,24 +57,18 @@ services:
       - key: CORS_ORIGINS
         value: '["https://apex-iron-web.onrender.com"]'
       - key: SEED_OWNER_EMAIL
-        value: "owner@apexiron.gym"
+        value: "owner@mdfitness.gym"
       - key: SEED_OWNER_PHONE
         value: "9000000001"
       - key: SEED_OWNER_PASSWORD
         sync: false
       - key: SEED_STAFF_EMAIL
-        value: "staff@apexiron.gym"
+        value: "staff@mdfitness.gym"
       - key: SEED_STAFF_PHONE
         value: "9000000002"
       - key: SEED_STAFF_PASSWORD
         sync: false
-      # Optional integrations (set in Render Dashboard -> Environment)
-      - key: RAZORPAY_KEY_ID
-        sync: false
-      - key: RAZORPAY_KEY_SECRET
-        sync: false
-      - key: RAZORPAY_WEBHOOK_SECRET
-        sync: false
+      # Optional SMTP email notifications (set in Render Dashboard -> Environment)
       - key: SMTP_HOST
         sync: false
       - key: SMTP_USERNAME

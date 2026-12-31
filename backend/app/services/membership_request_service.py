@@ -1,17 +1,22 @@
-"""Domain service for controlled Membership Request → Approval → Payment Link → Confirmation → Activation."""
+"""Manual UPI QR-code payment workflow service for MD Fitness.
 
-import logging
-from datetime import datetime, timedelta, timezone
+Strict 7-status lifecycle:
+  REQUESTED -> QR_SENT -> PAYMENT_SUBMITTED -> UNDER_REVIEW -> APPROVED
+                                                           --> REJECTED
+  (CANCELLED from non-approved states)
+
+ONLY Owner/authorized-staff approval after actual bank/UPI verification activates membership.
+Uploading a screenshot NEVER automatically activates membership.
+"""
+
+from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID
 
-import httpx
 from fastapi import HTTPException, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
 from app.core.events import event_broker
 from app.core.security import utcnow
 from app.models.entities import (
@@ -21,7 +26,6 @@ from app.models.entities import (
     MembershipHistory,
     MembershipRequest,
     Payment,
-    PaymentLink,
     PaymentTransaction,
     User,
 )
@@ -30,7 +34,6 @@ from app.models.enums import (
     MembershipStatus,
     NotificationType,
     PaymentConfirmationStatus,
-    PaymentLinkStatus,
     PaymentMethod,
     PaymentStatus,
     RenewalPolicy,
@@ -38,22 +41,12 @@ from app.models.enums import (
 )
 from app.schemas.requests import (
     MembershipRequestResponse,
-    PaymentLinkResponse,
     RequestPaymentSummary,
 )
 from app.services.audit import record_audit_log
 from app.services.membership_service import generate_code, generate_qr_token
-from app.services.notification_service import create_notification, send_email_sync
+from app.services.notification_service import create_notification
 from app.services.pricing import ensure_utc, get_or_create_settings, money
-
-logger = logging.getLogger(__name__)
-settings = get_settings()
-
-RAZORPAY_API_BASE = "https://api.razorpay.com/v1"
-
-
-def _to_paise(amount: Decimal) -> int:
-    return int((money(amount) * Decimal("100")).to_integral_value())
 
 
 def _user_display_name(u: User | None) -> str | None:
@@ -66,32 +59,25 @@ def _user_display_name(u: User | None) -> str | None:
     return u.email
 
 
-def serialize_payment_link(pl: PaymentLink) -> PaymentLinkResponse:
-    return PaymentLinkResponse(
-        id=pl.id,
-        membership_request_id=pl.membership_request_id,
-        gateway_link_id=pl.gateway_link_id,
-        payment_url=pl.payment_url,
-        amount=money(pl.amount),
-        currency=pl.currency,
-        status=pl.status,
-        created_by_name=_user_display_name(pl.created_by),
-        sent_at=pl.sent_at,
-        expires_at=pl.expires_at,
-        cancelled_at=pl.cancelled_at,
-        notes=pl.notes,
-        created_at=pl.created_at,
-    )
+def _lock_request(db: Session, request_id: UUID) -> MembershipRequest | None:
+    stmt = select(MembershipRequest).where(MembershipRequest.id == request_id)
+    if db.bind and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
 
 
-def serialize_membership_request(req: MembershipRequest) -> MembershipRequestResponse:
+def serialize_membership_request(req: MembershipRequest, db: Session | None = None) -> MembershipRequestResponse:
     cust = req.customer
-    cust_name = cust.customer_profile.full_name if (cust and cust.customer_profile) else (cust.email if cust else "—")
-    links = [serialize_payment_link(pl) for pl in (req.payment_links or [])]
-    active_link = next(
-        (l for l in links if l.status in (PaymentLinkStatus.CREATED, PaymentLinkStatus.SENT)),
-        None,
+    cust_name = (
+        cust.customer_profile.full_name
+        if (cust and cust.customer_profile)
+        else (cust.email if cust else "—")
     )
+    upi_instructions = None
+    if db is not None:
+        gs = get_or_create_settings(db)
+        upi_instructions = gs.upi_instructions
+
     payments = [
         RequestPaymentSummary(
             id=p.id,
@@ -100,7 +86,7 @@ def serialize_membership_request(req: MembershipRequest) -> MembershipRequestRes
             payment_method=p.payment_method,
             status=p.status,
             confirmation_status=p.confirmation_status,
-            gateway_payment_id=p.gateway_payment_id,
+            gateway_payment_id=None,
             offline_reference=p.offline_reference,
             verified_at=p.verified_at,
             confirmed_at=p.confirmed_at,
@@ -110,6 +96,7 @@ def serialize_membership_request(req: MembershipRequest) -> MembershipRequestRes
         )
         for p in sorted(req.payments or [], key=lambda x: x.created_at, reverse=True)
     ]
+
     return MembershipRequestResponse(
         id=req.id,
         request_number=req.request_number,
@@ -133,8 +120,19 @@ def serialize_membership_request(req: MembershipRequest) -> MembershipRequestRes
         reviewed_at=req.reviewed_at,
         rejection_reason=req.rejection_reason,
         notes=req.notes,
-        active_payment_link=active_link,
-        payment_links=links,
+        qr_sent_at=req.qr_sent_at,
+        qr_sent_by_name=_user_display_name(req.qr_sent_by),
+        has_qr_code=bool(req.qr_snapshot_path),
+        upi_id=req.upi_id_snapshot,
+        upi_payee_name=req.upi_payee_snapshot,
+        upi_instructions=upi_instructions,
+        payment_reference=req.payment_reference,
+        has_screenshot=bool(req.screenshot_path),
+        proof_submitted_at=req.proof_submitted_at,
+        proof_notes=req.proof_notes,
+        admin_notes=req.admin_notes,
+        approved_by_name=_user_display_name(req.approved_by),
+        approved_at=req.approved_at,
         payments=payments,
         activated_membership_number=req.membership.membership_number if req.membership else None,
         created_at=req.created_at,
@@ -142,9 +140,18 @@ def serialize_membership_request(req: MembershipRequest) -> MembershipRequestRes
     )
 
 
-def _notify_admins(db: Session, *, title: str, message: str, metadata: dict) -> None:
+def _notify_admins(
+    db: Session,
+    *,
+    title: str,
+    message: str,
+    metadata: dict | None = None,
+) -> None:
     admins = db.scalars(
-        select(User).where(User.role.in_([UserRole.OWNER, UserRole.STAFF]), User.is_active.is_(True))
+        select(User).where(
+            User.role.in_([UserRole.OWNER, UserRole.STAFF]),
+            User.is_active.is_(True),
+        )
     ).all()
     for admin in admins:
         create_notification(
@@ -152,460 +159,353 @@ def _notify_admins(db: Session, *, title: str, message: str, metadata: dict) -> 
             user_id=admin.id,
             title=title,
             message=message,
-            notification_type=NotificationType.SYSTEM,
-            metadata=metadata,
+            notification_type=NotificationType.PAYMENT,
+            metadata=metadata or {},
         )
 
 
-def _lock_request(db: Session, request_id: UUID) -> MembershipRequest | None:
-    stmt = select(MembershipRequest).where(MembershipRequest.id == request_id)
-    if db.bind and db.bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
-    return db.scalar(stmt)
-
-
-def generate_razorpay_payment_link(
+def send_upi_qr_for_request(
     db: Session,
     *,
     req: MembershipRequest,
     actor: User,
-    expires_hours: int = 72,
-    notes: str | None = None,
+    admin_notes: str | None = None,
     send_email: bool = True,
     ip_address: str | None = None,
-) -> PaymentLink:
-    if not settings.razorpay_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "Razorpay is not configured on the server. Set RAZORPAY_KEY_ID and "
-                "RAZORPAY_KEY_SECRET in backend/.env to issue online payment links."
-            ),
-        )
-
-    locked = _lock_request(db, req.id) or req
-    if locked.status not in (
-        MembershipRequestStatus.APPROVED,
-        MembershipRequestStatus.PAYMENT_LINK_SENT,
+) -> MembershipRequest:
+    if req.status not in (
+        MembershipRequestStatus.REQUESTED,
+        MembershipRequestStatus.QR_SENT,
+        MembershipRequestStatus.REJECTED,
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Payment links can only be created for APPROVED requests (current: {locked.status.value}).",
+            detail=f"Cannot send QR code for request in status {req.status.value}.",
         )
 
-    # Prevent multiple unintended active payment links for the same request
-    existing_active = db.scalar(
-        select(PaymentLink).where(
-            PaymentLink.membership_request_id == locked.id,
-            PaymentLink.status.in_([PaymentLinkStatus.CREATED, PaymentLinkStatus.SENT]),
+    gs = get_or_create_settings(db)
+    if not gs.upi_qr_image_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload the gym owner's UPI QR code in Gym Settings or Payments before sending it to members.",
+        )
+
+    prev = req.status.value
+    now = utcnow()
+    req.status = MembershipRequestStatus.QR_SENT
+    req.qr_sent_at = now
+    req.qr_sent_by_id = actor.id
+    req.qr_snapshot_path = gs.upi_qr_image_path
+    req.upi_id_snapshot = gs.upi_id
+    req.upi_payee_snapshot = gs.upi_payee_name or gs.gym_name
+    req.reviewed_by_id = actor.id
+    req.reviewed_at = now
+    req.rejection_reason = None
+    if admin_notes is not None:
+        req.admin_notes = admin_notes.strip() or None
+
+    create_notification(
+        db,
+        user_id=req.customer_id,
+        title="UPI QR Code Ready for Payment",
+        message=(
+            f"MD Fitness has shared the UPI QR code for your request {req.request_number} "
+            f"(₹{money(req.final_amount)} for {req.plan_name_snapshot}). "
+            f"Open your Payment Status page to scan, pay directly via UPI, and upload your screenshot or UTR reference."
+        ),
+        notification_type=NotificationType.PAYMENT,
+        metadata={"request_id": str(req.id), "request_number": req.request_number},
+        email_to=(req.customer.email if (send_email and req.customer) else None),
+    )
+    record_audit_log(
+        db,
+        actor=actor,
+        action="SEND_UPI_QR",
+        entity_type="MembershipRequest",
+        entity_id=req.id,
+        previous_value={"status": prev},
+        new_value={
+            "status": req.status.value,
+            "request_number": req.request_number,
+            "upi_id": req.upi_id_snapshot,
+        },
+        ip_address=ip_address,
+    )
+    db.commit()
+    db.refresh(req)
+    event_broker.publish("membership_request_updated", {"request_id": str(req.id), "status": req.status.value})
+    event_broker.publish("dashboard_updated", {"reason": "qr_sent"})
+    return req
+
+
+def submit_payment_proof(
+    db: Session,
+    *,
+    req: MembershipRequest,
+    customer: User,
+    payment_reference: str | None,
+    screenshot_path: str | None,
+    screenshot_mime: str | None,
+    proof_notes: str | None = None,
+    ip_address: str | None = None,
+) -> MembershipRequest:
+    """Member submits screenshot and/or UTR reference. NEVER activates membership!"""
+    if req.customer_id != customer.id:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    if req.status not in (
+        MembershipRequestStatus.QR_SENT,
+        MembershipRequestStatus.PAYMENT_SUBMITTED,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payment proof can only be submitted after the owner shares the UPI QR code.",
+        )
+
+    cleaned_ref = (payment_reference or "").strip() or req.payment_reference
+    final_shot = screenshot_path or req.screenshot_path
+    final_mime = screenshot_mime or req.screenshot_mime
+
+    if not cleaned_ref and not final_shot:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please upload a payment screenshot or enter your UPI transaction/UTR reference ID.",
+        )
+    if cleaned_ref and len(cleaned_ref) < 4:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Transaction / UTR reference must be at least 4 characters.",
+        )
+
+    prev = req.status.value
+    now = utcnow()
+    req.payment_reference = cleaned_ref
+    req.screenshot_path = final_shot
+    req.screenshot_mime = final_mime
+    req.proof_submitted_at = now
+    if proof_notes is not None:
+        req.proof_notes = proof_notes.strip() or None
+    req.status = MembershipRequestStatus.PAYMENT_SUBMITTED
+
+    # Create or update a PENDING payment record awaiting manual owner verification
+    pending_pay = db.scalar(
+        select(Payment).where(
+            Payment.membership_request_id == req.id,
+            Payment.status == PaymentStatus.PENDING,
         )
     )
-    if existing_active is not None:
+    if pending_pay is None:
+        pending_pay = Payment(
+            receipt_number=generate_code("RCP"),
+            membership_request_id=req.id,
+            user_id=req.customer_id,
+            amount=money(req.final_amount),
+            currency="INR",
+            payment_method=PaymentMethod.UPI_QR,
+            status=PaymentStatus.PENDING,
+            offline_reference=cleaned_ref,
+            confirmation_status=PaymentConfirmationStatus.AWAITING_ADMIN_CONFIRMATION,
+            internal_notes="Member submitted UPI proof. Awaiting manual bank verification.",
+        )
+        db.add(pending_pay)
+        db.flush()
+    else:
+        pending_pay.offline_reference = cleaned_ref
+        pending_pay.confirmation_status = PaymentConfirmationStatus.AWAITING_ADMIN_CONFIRMATION
+
+    db.add(
+        PaymentTransaction(
+            payment_id=pending_pay.id,
+            event_type="UPI_PROOF_SUBMITTED",
+            status=PaymentStatus.PENDING.value,
+            amount=pending_pay.amount,
+            raw_payload={
+                "payment_reference": cleaned_ref,
+                "has_screenshot": bool(final_shot),
+            },
+        )
+    )
+
+    cust_name = customer.customer_profile.full_name if customer.customer_profile else customer.email
+    _notify_admins(
+        db,
+        title="Payment Proof Submitted",
+        message=(
+            f"{cust_name} submitted UPI payment proof for {req.request_number} "
+            f"(₹{money(req.final_amount)}). Verify in your bank/UPI app before approving."
+        ),
+        metadata={"request_id": str(req.id), "request_number": req.request_number},
+    )
+    record_audit_log(
+        db,
+        actor=customer,
+        action="SUBMIT_PAYMENT_PROOF",
+        entity_type="MembershipRequest",
+        entity_id=req.id,
+        previous_value={"status": prev},
+        new_value={
+            "status": req.status.value,
+            "payment_reference": cleaned_ref,
+            "has_screenshot": bool(final_shot),
+        },
+        ip_address=ip_address,
+    )
+    db.commit()
+    db.refresh(req)
+    event_broker.publish("membership_request_updated", {"request_id": str(req.id), "status": req.status.value})
+    event_broker.publish("dashboard_updated", {"reason": "proof_submitted"})
+    return req
+
+
+def mark_request_under_review(
+    db: Session,
+    *,
+    req: MembershipRequest,
+    actor: User,
+    admin_notes: str | None = None,
+    ip_address: str | None = None,
+) -> MembershipRequest:
+    if req.status != MembershipRequestStatus.PAYMENT_SUBMITTED:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Only PAYMENT_SUBMITTED requests can be marked UNDER_REVIEW (current: {req.status.value}).",
+        )
+    prev = req.status.value
+    req.status = MembershipRequestStatus.UNDER_REVIEW
+    req.reviewed_by_id = actor.id
+    req.reviewed_at = utcnow()
+    if admin_notes is not None:
+        req.admin_notes = admin_notes.strip() or None
+    record_audit_log(
+        db,
+        actor=actor,
+        action="MARK_PAYMENT_UNDER_REVIEW",
+        entity_type="MembershipRequest",
+        entity_id=req.id,
+        previous_value={"status": prev},
+        new_value={"status": req.status.value},
+        ip_address=ip_address,
+    )
+    db.commit()
+    db.refresh(req)
+    event_broker.publish("membership_request_updated", {"request_id": str(req.id), "status": req.status.value})
+    return req
+
+
+def approve_request_payment_and_activate(
+    db: Session,
+    *,
+    req: MembershipRequest,
+    actor: User,
+    payment_reference: str | None = None,
+    payment_method: PaymentMethod = PaymentMethod.UPI_QR,
+    admin_notes: str | None = None,
+    verified_in_bank: bool = False,
+    ip_address: str | None = None,
+) -> tuple[MembershipRequest, Membership, Payment]:
+    """Atomic manual approval + membership activation.
+
+    Strictly prevents duplicate approval and requires explicit owner/staff confirmation.
+    """
+    locked = _lock_request(db, req.id)
+    if locked is None:
+        raise HTTPException(status_code=404, detail="Payment request not found.")
+    req = locked
+
+    if req.status == MembershipRequestStatus.APPROVED or req.membership is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="An active payment link already exists for this request. Cancel it before generating a replacement link.",
+            detail="This payment request has already been approved and activated.",
         )
 
-    amount_paise = _to_paise(locked.final_amount)
-    if amount_paise <= 0:
-        raise HTTPException(status_code=400, detail="Approved amount must be greater than zero.")
-
-    expires_at = utcnow() + timedelta(hours=expires_hours)
-    customer = locked.customer
-    cust_name = customer.customer_profile.full_name if (customer and customer.customer_profile) else customer.email
-
-    payload = {
-        "amount": amount_paise,
-        "currency": "INR",
-        "accept_partial": False,
-        "reference_id": f"{locked.request_number}-{generate_code('LNK')[-6:]}",
-        "description": f"{locked.plan_name_snapshot} Membership ({locked.request_number})",
-        "customer": {
-            "name": cust_name,
-            "email": customer.email,
-            "contact": customer.phone,
-        },
-        "notify": {"sms": False, "email": False},  # We control email sending explicitly
-        "reminder_enable": False,
-        "expire_by": int(expires_at.timestamp()),
-        "notes": {
-            "membership_request_id": str(locked.id),
-            "request_number": locked.request_number,
-            "customer_id": str(locked.customer_id),
-        },
-        "callback_url": f"{settings.FRONTEND_BASE_URL.rstrip('/')}/application-status",
-        "callback_method": "get",
-    }
-
-    try:
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post(
-                f"{RAZORPAY_API_BASE}/payment_links",
-                auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET),
-                json=payload,
-            )
-    except httpx.HTTPError as exc:
-        logger.exception("Razorpay payment link creation connection failed")
+    if req.status not in (
+        MembershipRequestStatus.PAYMENT_SUBMITTED,
+        MembershipRequestStatus.UNDER_REVIEW,
+    ):
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Unable to reach Razorpay Payment Links API. Please retry.",
-        ) from exc
-
-    if resp.status_code not in (200, 201):
-        logger.error("Razorpay payment link failed: %s %s", resp.status_code, resp.text)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Razorpay declined payment link creation. Verify credentials and request details.",
-        )
-
-    rzp_link = resp.json()
-    short_url = rzp_link.get("short_url")
-    link_id = rzp_link.get("id")
-    if not short_url or not link_id:
-        raise HTTPException(status_code=502, detail="Unexpected response from Razorpay Payment Links API.")
-
-    now = utcnow()
-    pl = PaymentLink(
-        membership_request_id=locked.id,
-        gateway_link_id=link_id,
-        payment_url=short_url,
-        amount=money(locked.final_amount),
-        currency="INR",
-        status=PaymentLinkStatus.SENT if send_email else PaymentLinkStatus.CREATED,
-        created_by_id=actor.id,
-        sent_at=now if send_email else None,
-        expires_at=expires_at,
-        notes=notes,
-    )
-    db.add(pl)
-    db.flush()
-
-    prev_status = locked.status.value
-    locked.status = MembershipRequestStatus.PAYMENT_LINK_SENT if send_email else locked.status
-
-    if send_email:
-        create_notification(
-            db,
-            user_id=locked.customer_id,
-            title="Payment Link Ready",
-            message=(
-                f"Your {locked.plan_name_snapshot} membership request ({locked.request_number}) is approved! "
-                f"Please complete payment of ₹{locked.final_amount} using your secure Razorpay link: {short_url}. "
-                f"Note: membership activates after final admin confirmation."
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Cannot approve request in status {req.status.value}. "
+                "Member must submit payment proof first."
             ),
-            notification_type=NotificationType.PAYMENT,
-            metadata={"request_id": str(locked.id), "payment_url": short_url},
-            email_to=customer.email,
         )
 
-    record_audit_log(
-        db,
-        actor=actor,
-        action="GENERATE_PAYMENT_LINK",
-        entity_type="PaymentLink",
-        entity_id=pl.id,
-        previous_value={"request_status": prev_status},
-        new_value={
-            "request_number": locked.request_number,
-            "gateway_link_id": link_id,
-            "amount": str(pl.amount),
-            "sent_email": send_email,
-        },
-        ip_address=ip_address,
-    )
-
-    db.commit()
-    db.refresh(pl)
-    event_broker.publish("membership_request_updated", {"request_id": str(locked.id), "status": locked.status.value})
-    return pl
-
-
-def verify_payment_link_against_razorpay(db: Session, pl: PaymentLink) -> dict | None:
-    """Independently verify payment link status directly with Razorpay API."""
-    if not settings.razorpay_enabled or not pl.gateway_link_id:
-        return None
-    try:
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.get(
-                f"{RAZORPAY_API_BASE}/payment_links/{pl.gateway_link_id}",
-                auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET),
-            )
-        if resp.status_code == 200:
-            return resp.json()
-    except httpx.HTTPError:
-        logger.exception("Failed to verify payment link %s with Razorpay", pl.gateway_link_id)
-    return None
-
-
-def cancel_payment_link(
-    db: Session,
-    *,
-    pl: PaymentLink,
-    actor: User,
-    ip_address: str | None = None,
-) -> PaymentLink:
-    if pl.status in (PaymentLinkStatus.PAID, PaymentLinkStatus.CANCELLED):
+    if not verified_in_bank:
         raise HTTPException(
-            status_code=400,
-            detail=f"Cannot cancel a payment link with status {pl.status.value}.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please confirm you verified the actual transaction in your bank/UPI statement before approving.",
         )
 
-    if settings.razorpay_enabled and pl.gateway_link_id:
-        try:
-            with httpx.Client(timeout=10.0) as client:
-                client.post(
-                    f"{RAZORPAY_API_BASE}/payment_links/{pl.gateway_link_id}/cancel",
-                    auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET),
-                )
-        except httpx.HTTPError:
-            logger.warning("Could not cancel link %s on Razorpay; cancelling locally", pl.gateway_link_id)
-
-    prev = pl.status.value
-    pl.status = PaymentLinkStatus.CANCELLED
-    pl.cancelled_at = utcnow()
-    req = pl.membership_request
-    if req and req.status == MembershipRequestStatus.PAYMENT_LINK_SENT:
-        req.status = MembershipRequestStatus.APPROVED
-
-    record_audit_log(
-        db,
-        actor=actor,
-        action="CANCEL_PAYMENT_LINK",
-        entity_type="PaymentLink",
-        entity_id=pl.id,
-        previous_value={"status": prev},
-        new_value={"status": pl.status.value, "request_number": req.request_number if req else None},
-        ip_address=ip_address,
-    )
-    db.commit()
-    db.refresh(pl)
-    event_broker.publish("membership_request_updated", {"request_id": str(pl.membership_request_id)})
-    return pl
-
-
-def record_verified_payment_for_request_link(
-    db: Session,
-    *,
-    pl: PaymentLink,
-    gateway_payment_id: str,
-    captured_amount_paise: int | None,
-    raw_payload: dict,
-    dedup_key: str,
-) -> dict:
-    """Record a Razorpay-verified payment link payment WITHOUT auto-activating membership."""
-    expected_paise = _to_paise(pl.amount)
-    if captured_amount_paise is not None and int(captured_amount_paise) != expected_paise:
-        logger.error(
-            "Payment link amount mismatch for %s: got %s expected %s",
-            pl.gateway_link_id,
-            captured_amount_paise,
-            expected_paise,
+    final_ref = (payment_reference or req.payment_reference or "").strip()
+    if not final_ref:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A UPI transaction/UTR reference or receipt number is required to approve payment.",
         )
-        return {"status": "rejected", "reason": "amount_mismatch"}
 
-    req = _lock_request(db, pl.membership_request_id)
-    if req is None:
-        return {"status": "ignored", "reason": "request_not_found"}
-
-    existing_payment = db.scalar(
-        select(Payment).where(Payment.gateway_payment_id == gateway_payment_id)
-    )
     now = utcnow()
-    if existing_payment is None:
+    payment = db.scalar(
+        select(Payment)
+        .where(
+            Payment.membership_request_id == req.id,
+            Payment.status.in_([PaymentStatus.PENDING, PaymentStatus.CREATED]),
+        )
+        .order_by(Payment.created_at.desc())
+    )
+    if payment is None:
         payment = Payment(
             receipt_number=generate_code("RCP"),
             membership_request_id=req.id,
-            payment_link_id=pl.id,
             user_id=req.customer_id,
-            amount=money(pl.amount),
-            currency=pl.currency,
-            payment_method=PaymentMethod.RAZORPAY,
+            amount=money(req.final_amount),
+            currency="INR",
+            payment_method=payment_method,
             status=PaymentStatus.SUCCESS,
-            gateway_payment_id=gateway_payment_id,
+            offline_reference=final_ref,
+            confirmation_status=PaymentConfirmationStatus.CONFIRMED,
             verified_at=now,
+            confirmed_by_id=actor.id,
+            confirmed_at=now,
             paid_at=now,
-            confirmation_status=PaymentConfirmationStatus.AWAITING_ADMIN_CONFIRMATION,
+            internal_notes=admin_notes,
         )
         db.add(payment)
         db.flush()
     else:
-        payment = existing_payment
-        if payment.verified_at is None:
-            payment.verified_at = now
-        if payment.confirmation_status == PaymentConfirmationStatus.NONE:
-            payment.confirmation_status = PaymentConfirmationStatus.AWAITING_ADMIN_CONFIRMATION
-
-    pl.status = PaymentLinkStatus.PAID
-    if req.status not in (
-        MembershipRequestStatus.ACTIVATED,
-        MembershipRequestStatus.CANCELLED,
-        MembershipRequestStatus.REJECTED,
-    ):
-        req.status = MembershipRequestStatus.PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION
-
-    try:
-        db.add(
-            PaymentTransaction(
-                payment_id=payment.id,
-                event_type="WEBHOOK:payment_link.paid",
-                gateway_event_id=dedup_key,
-                gateway_payment_id=gateway_payment_id,
-                status=PaymentStatus.SUCCESS.value,
-                amount=payment.amount,
-                raw_payload=raw_payload,
-            )
-        )
-        db.flush()
-    except IntegrityError:
-        db.rollback()
-        return {"status": "duplicate_ignored", "event_id": dedup_key}
-
-    _notify_admins(
-        db,
-        title="Payment Received — Confirmation Required",
-        message=(
-            f"Verified Razorpay payment of ₹{payment.amount} received for request "
-            f"{req.request_number} ({req.plan_name_snapshot}). Confirm to activate membership."
-        ),
-        metadata={"request_id": str(req.id), "payment_id": str(payment.id)},
-    )
-    create_notification(
-        db,
-        user_id=req.customer_id,
-        title="Payment Received — Awaiting Admin Confirmation",
-        message=(
-            f"We received your verified payment of ₹{payment.amount} for {req.request_number}. "
-            f"Your membership will activate once our admin confirms it."
-        ),
-        notification_type=NotificationType.PAYMENT,
-        metadata={"request_id": str(req.id)},
-        email_to=req.customer.email if req.customer else None,
-    )
-
-    db.commit()
-    event_broker.publish("payment_updated", {"payment_id": str(payment.id), "request_id": str(req.id)})
-    event_broker.publish("membership_request_updated", {"request_id": str(req.id), "status": req.status.value})
-    return {"status": "processed", "event": "payment_link.paid"}
-
-
-def confirm_request_payment_and_activate(
-    db: Session,
-    *,
-    req: MembershipRequest,
-    actor: User,
-    payment_id: UUID | None = None,
-    offline_reference: str | None = None,
-    payment_method: PaymentMethod | None = None,
-    internal_notes: str | None = None,
-    ip_address: str | None = None,
-) -> tuple[MembershipRequest, Membership, Payment]:
-    """Atomic final admin confirmation + membership activation.
-
-    Security invariant: online Razorpay payments MUST already be independently
-    verified (verified_at IS NOT NULL). Admin confirmation can NEVER mark an
-    unverified online payment as successful.
-    """
-    locked = _lock_request(db, req.id) or req
-    if locked.status == MembershipRequestStatus.ACTIVATED and locked.membership is not None:
-        existing_p = db.scalar(
-            select(Payment)
-            .where(Payment.membership_request_id == locked.id)
-            .order_by(Payment.created_at.desc())
-        )
-        return locked, locked.membership, existing_p
-
-    if locked.status in (MembershipRequestStatus.REJECTED, MembershipRequestStatus.CANCELLED):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Cannot activate a {locked.status.value.lower()} request.",
-        )
-
-    payment: Payment | None = None
-    if payment_id is not None:
-        payment = db.get(Payment, payment_id)
-        if payment is None or payment.membership_request_id != locked.id:
-            raise HTTPException(status_code=404, detail="Payment record not found for this request.")
-    else:
-        payment = db.scalar(
-            select(Payment)
-            .where(Payment.membership_request_id == locked.id)
-            .order_by(Payment.created_at.desc())
-        )
-
-    if payment is not None and payment.payment_method == PaymentMethod.RAZORPAY:
-        if payment.status != PaymentStatus.SUCCESS or payment.verified_at is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Online Razorpay payment has not been independently verified yet. Cannot confirm.",
-            )
-    elif payment is None:
-        # Try independent server-side Razorpay verification if a payment link exists
-        active_link = db.scalar(
-            select(PaymentLink)
-            .where(
-                PaymentLink.membership_request_id == locked.id,
-                PaymentLink.status.in_([PaymentLinkStatus.SENT, PaymentLinkStatus.PAID]),
-            )
-            .order_by(PaymentLink.created_at.desc())
-        )
-        if active_link and active_link.gateway_link_id and settings.razorpay_enabled:
-            rzp_data = verify_payment_link_against_razorpay(db, active_link)
-            if rzp_data and rzp_data.get("status") == "paid":
-                payments_list = rzp_data.get("payments") or []
-                rzp_pid = payments_list[0].get("payment_id") if payments_list else f"plink:{active_link.gateway_link_id}"
-                now = utcnow()
-                payment = Payment(
-                    receipt_number=generate_code("RCP"),
-                    membership_request_id=locked.id,
-                    payment_link_id=active_link.id,
-                    user_id=locked.customer_id,
-                    amount=money(active_link.amount),
-                    currency=active_link.currency,
-                    payment_method=PaymentMethod.RAZORPAY,
-                    status=PaymentStatus.SUCCESS,
-                    gateway_payment_id=rzp_pid,
-                    verified_at=now,
-                    paid_at=now,
-                    confirmation_status=PaymentConfirmationStatus.AWAITING_ADMIN_CONFIRMATION,
-                )
-                active_link.status = PaymentLinkStatus.PAID
-                db.add(payment)
-                db.flush()
-
-    if payment is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "No verified payment found for this request. Wait for verified Razorpay payment "
-                "or record a verified offline Cash/UPI reference first."
-            ),
-        )
-
-    if payment.payment_method in (PaymentMethod.CASH_AT_GYM, PaymentMethod.UPI_AT_GYM):
-        ref = offline_reference or payment.offline_reference
-        if not ref or not ref.strip():
-            raise HTTPException(status_code=400, detail="Offline payment reference is required.")
-        payment.offline_reference = ref.strip()
         payment.status = PaymentStatus.SUCCESS
-        payment.verified_at = payment.verified_at or utcnow()
-        payment.paid_at = payment.paid_at or utcnow()
+        payment.payment_method = payment_method
+        payment.offline_reference = final_ref
+        payment.confirmation_status = PaymentConfirmationStatus.CONFIRMED
+        payment.verified_at = now
+        payment.confirmed_by_id = actor.id
+        payment.confirmed_at = now
+        payment.paid_at = now
+        if admin_notes is not None:
+            payment.internal_notes = admin_notes.strip() or None
 
-    now = utcnow()
-    prev_req_status = locked.status.value
-    payment.confirmation_status = PaymentConfirmationStatus.CONFIRMED
-    payment.confirmed_by_id = actor.id
-    payment.confirmed_at = now
-    if internal_notes:
-        payment.internal_notes = internal_notes.strip()
+    db.add(
+        PaymentTransaction(
+            payment_id=payment.id,
+            event_type="MANUAL_UPI_PAYMENT_APPROVED",
+            status=PaymentStatus.SUCCESS.value,
+            amount=payment.amount,
+            raw_payload={
+                "payment_reference": final_ref,
+                "approved_by": str(actor.id),
+                "verified_in_bank": True,
+                "admin_notes": admin_notes,
+            },
+        )
+    )
 
-    # Calculate start & end dates honoring gym renewal policy
+    # Calculate start/end dates following configured renewal policy
     gs = get_or_create_settings(db)
     start_date = now
     if gs.renewal_policy == RenewalPolicy.STACK_AFTER_EXPIRY:
         latest_active = db.scalar(
             select(Membership)
             .where(
-                Membership.user_id == locked.customer_id,
+                Membership.user_id == req.customer_id,
                 Membership.status == MembershipStatus.ACTIVE,
                 Membership.end_date > now,
             )
@@ -613,110 +513,175 @@ def confirm_request_payment_and_activate(
         )
         if latest_active is not None:
             start_date = ensure_utc(latest_active.end_date)
-
-    end_date = start_date + timedelta(days=locked.duration_days_snapshot)
+    end_date = start_date + timedelta(days=req.duration_days_snapshot)
 
     membership = Membership(
-        membership_number=generate_code("AIG"),
+        membership_number=generate_code("MDF"),
         qr_code_token=generate_qr_token(),
-        user_id=locked.customer_id,
-        plan_id=locked.plan_id,
-        source_request_id=locked.id,
-        activated_by_id=actor.id,
-        activated_at=now,
-        plan_name_snapshot=locked.plan_name_snapshot,
-        duration_days_snapshot=locked.duration_days_snapshot,
-        price_paid=locked.final_amount,
-        original_price_snapshot=locked.plan_price_snapshot,
-        discount_snapshot=locked.discount_snapshot,
+        user_id=req.customer_id,
+        plan_id=req.plan_id,
+        registration_id=None,
+        source_request_id=req.id,
+        plan_name_snapshot=req.plan_name_snapshot,
+        duration_days_snapshot=req.duration_days_snapshot,
+        price_paid=money(req.final_amount),
+        original_price_snapshot=money(req.plan_price_snapshot),
+        discount_snapshot=money(req.discount_snapshot),
         start_date=start_date,
         end_date=end_date,
         status=MembershipStatus.ACTIVE,
+        activated_by_id=actor.id,
+        activated_at=now,
     )
-    try:
-        with db.begin_nested():
-            db.add(membership)
-            db.flush()
-    except IntegrityError:
-        membership = db.scalar(select(Membership).where(Membership.source_request_id == locked.id))
-        if membership is None:
-            raise
+    db.add(membership)
+    db.flush()
 
     payment.membership_id = membership.id
-    locked.status = MembershipRequestStatus.ACTIVATED
 
-    # Idempotent coupon redemption
-    if locked.coupon_id is not None:
-        coupon = db.get(Coupon, locked.coupon_id)
+    if req.coupon_id:
+        coupon = db.get(Coupon, req.coupon_id)
         if coupon is not None:
-            coupon.used_count += 1
+            coupon.used_count = int(coupon.used_count or 0) + 1
+            db.add(
+                CouponRedemption(
+                    coupon_id=coupon.id,
+                    user_id=req.customer_id,
+                    registration_id=None,
+                    discount_amount=money(req.discount_snapshot),
+                )
+            )
 
     db.add(
         MembershipHistory(
             membership_id=membership.id,
-            previous_status=MembershipStatus.PENDING.value,
+            previous_status=None,
             new_status=MembershipStatus.ACTIVE.value,
-            action="ADMIN_CONFIRMED_AND_ACTIVATED",
-            note=f"Confirmed by {actor.email} for request {locked.request_number}.",
+            action="ACTIVATED_AFTER_MANUAL_VERIFICATION",
+            note=f"Approved by {actor.email} (ref: {final_ref})",
             performed_by_id=actor.id,
         )
     )
 
-    db.add(
-        PaymentTransaction(
-            payment_id=payment.id,
-            event_type="ADMIN_CONFIRMED",
-            gateway_payment_id=payment.gateway_payment_id,
-            status=PaymentStatus.SUCCESS.value,
-            amount=payment.amount,
-            raw_payload={
-                "confirmed_by": actor.email,
-                "request_number": locked.request_number,
-                "membership_number": membership.membership_number,
-            },
-        )
-    )
-
-    record_audit_log(
-        db,
-        actor=actor,
-        action="CONFIRM_PAYMENT_AND_ACTIVATE",
-        entity_type="MembershipRequest",
-        entity_id=locked.id,
-        previous_value={"status": prev_req_status},
-        new_value={
-            "status": locked.status.value,
-            "payment_id": str(payment.id),
-            "receipt_number": payment.receipt_number,
-            "membership_number": membership.membership_number,
-            "amount": str(payment.amount),
-        },
-        ip_address=ip_address,
-    )
+    prev = req.status.value
+    req.status = MembershipRequestStatus.APPROVED
+    req.payment_reference = final_ref
+    req.reviewed_by_id = actor.id
+    req.reviewed_at = now
+    req.approved_by_id = actor.id
+    req.approved_at = now
+    if admin_notes is not None:
+        req.admin_notes = admin_notes.strip() or None
 
     create_notification(
         db,
-        user_id=locked.customer_id,
-        title="Membership Activated!",
+        user_id=req.customer_id,
+        title="Payment Approved — Membership Activated!",
         message=(
-            f"Your {locked.plan_name_snapshot} membership ({membership.membership_number}) is now ACTIVE "
-            f"from {start_date.strftime('%d %b %Y')} to {end_date.strftime('%d %b %Y')}. "
-            f"You now have full access to your Member Dashboard and digital card."
+            f"Your payment of ₹{money(req.final_amount)} (ref: {final_ref}) has been verified and approved. "
+            f"Your {req.plan_name_snapshot} membership ({membership.membership_number}) is now ACTIVE until "
+            f"{end_date.strftime('%d %b %Y')}."
         ),
         notification_type=NotificationType.MEMBERSHIP,
         metadata={
-            "request_id": str(locked.id),
+            "request_id": str(req.id),
             "membership_id": str(membership.id),
             "membership_number": membership.membership_number,
         },
-        email_to=locked.customer.email if locked.customer else None,
+        email_to=req.customer.email if req.customer else None,
     )
-
+    record_audit_log(
+        db,
+        actor=actor,
+        action="APPROVE_PAYMENT_AND_ACTIVATE_MEMBERSHIP",
+        entity_type="MembershipRequest",
+        entity_id=req.id,
+        previous_value={"status": prev},
+        new_value={
+            "status": MembershipRequestStatus.APPROVED.value,
+            "payment_reference": final_ref,
+            "amount": str(req.final_amount),
+            "membership_number": membership.membership_number,
+        },
+        ip_address=ip_address,
+    )
     db.commit()
-    db.refresh(locked)
+    db.refresh(req)
     db.refresh(membership)
     db.refresh(payment)
-    event_broker.publish("payment_updated", {"payment_id": str(payment.id), "status": "CONFIRMED"})
-    event_broker.publish("membership_updated", {"user_id": str(locked.customer_id), "membership_id": str(membership.id)})
-    event_broker.publish("membership_request_updated", {"request_id": str(locked.id), "status": "ACTIVATED"})
-    return locked, membership, payment
+    event_broker.publish("membership_request_updated", {"request_id": str(req.id), "status": req.status.value})
+    event_broker.publish("membership_updated", {"membership_id": str(membership.id), "status": "ACTIVE"})
+    event_broker.publish("dashboard_updated", {"reason": "payment_approved"})
+    return req, membership, payment
+
+
+def reject_request_payment(
+    db: Session,
+    *,
+    req: MembershipRequest,
+    actor: User,
+    reason: str,
+    admin_notes: str | None = None,
+    ip_address: str | None = None,
+) -> MembershipRequest:
+    if req.status in (MembershipRequestStatus.APPROVED, MembershipRequestStatus.CANCELLED):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot reject a request in status {req.status.value}.",
+        )
+    prev = req.status.value
+    now = utcnow()
+    req.status = MembershipRequestStatus.REJECTED
+    req.reviewed_by_id = actor.id
+    req.reviewed_at = now
+    req.rejection_reason = reason.strip()
+    if admin_notes is not None:
+        req.admin_notes = admin_notes.strip() or None
+
+    # Mark any pending payment record as FAILED / REJECTED (never delete history!)
+    pending_payments = db.scalars(
+        select(Payment).where(
+            Payment.membership_request_id == req.id,
+            Payment.status == PaymentStatus.PENDING,
+        )
+    ).all()
+    for p in pending_payments:
+        p.status = PaymentStatus.FAILED
+        p.confirmation_status = PaymentConfirmationStatus.REJECTED
+        p.failure_reason = req.rejection_reason
+        db.add(
+            PaymentTransaction(
+                payment_id=p.id,
+                event_type="MANUAL_UPI_PAYMENT_REJECTED",
+                status=PaymentStatus.FAILED.value,
+                amount=p.amount,
+                raw_payload={"reason": req.rejection_reason, "rejected_by": str(actor.id)},
+            )
+        )
+
+    create_notification(
+        db,
+        user_id=req.customer_id,
+        title="Payment Request Rejected",
+        message=(
+            f"Your payment request {req.request_number} could not be approved. "
+            f"Reason: {req.rejection_reason}. Please contact MD Fitness or submit a new request."
+        ),
+        notification_type=NotificationType.PAYMENT,
+        metadata={"request_id": str(req.id), "reason": req.rejection_reason},
+        email_to=req.customer.email if req.customer else None,
+    )
+    record_audit_log(
+        db,
+        actor=actor,
+        action="REJECT_PAYMENT_REQUEST",
+        entity_type="MembershipRequest",
+        entity_id=req.id,
+        previous_value={"status": prev},
+        new_value={"status": "REJECTED", "reason": req.rejection_reason},
+        ip_address=ip_address,
+    )
+    db.commit()
+    db.refresh(req)
+    event_broker.publish("membership_request_updated", {"request_id": str(req.id), "status": "REJECTED"})
+    event_broker.publish("dashboard_updated", {"reason": "payment_rejected"})
+    return req

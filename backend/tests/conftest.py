@@ -7,10 +7,8 @@ from sqlalchemy.pool import StaticPool
 
 os.environ["ENVIRONMENT"] = "testing"
 os.environ["SECRET_KEY"] = "test-secret-key-for-automated-tests-only-minimum-64-characters-long"
-os.environ["RAZORPAY_KEY_ID"] = "rzp_test_key123"
-os.environ["RAZORPAY_KEY_SECRET"] = "rzp_test_secret_456"
-os.environ["RAZORPAY_WEBHOOK_SECRET"] = "rzp_webhook_secret_789"
 os.environ["DATABASE_URL"] = "sqlite://"
+os.environ["ENFORCE_OWNER_2FA"] = "false"
 
 from app.core.database import Base, get_db
 from app.core.permissions import PERMISSION_DEFINITIONS, ROLE_DEFINITIONS

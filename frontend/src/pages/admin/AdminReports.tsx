@@ -4,6 +4,7 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import { Download, FileSpreadsheet, FileText } from 'lucide-react'
 import { api, downloadAuthenticatedFile } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
+import { useTheme } from '../../context/ThemeContext'
 import { formatINR } from '../../lib/format'
 import { Button, Card, LoadingScreen } from '../../components/ui'
 
@@ -24,6 +25,13 @@ interface ReportData {
 
 export const AdminReports: React.FC = () => {
   const { isOwner } = useAuth()
+  const { resolvedTheme } = useTheme()
+  const chart =
+    resolvedTheme === 'aurora'
+      ? { accent: '#8B5CF6', grid: '#E4D6F2', axis: '#6D5E80', bg: '#FFFFFF', border: '#E4D6F2', fg: '#2B1F3A' }
+      : resolvedTheme === 'light'
+        ? { accent: '#4338CA', grid: '#E2E6EF', axis: '#5B6474', bg: '#FFFFFF', border: '#E2E6EF', fg: '#111827' }
+        : { accent: '#C6FF3D', grid: '#2A2E37', axis: '#9CA3B2', bg: '#13151B', border: '#2C303C', fg: '#F5F7FA' }
   const [dateFrom, setDateFrom] = useState(
     new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10)
   )
@@ -118,13 +126,13 @@ export const AdminReports: React.FC = () => {
               <div className="h-64">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={data.by_day}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#2A2E37" />
-                    <XAxis dataKey="date" stroke="#A0A3AA" fontSize={10} />
-                    <YAxis stroke="#A0A3AA" fontSize={11} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={chart.grid} />
+                    <XAxis dataKey="date" stroke={chart.axis} fontSize={10} />
+                    <YAxis stroke={chart.axis} fontSize={11} />
                     <Tooltip
-                      contentStyle={{ backgroundColor: '#191B20', border: '1px solid #2A2E37', borderRadius: '12px' }}
+                      contentStyle={{ backgroundColor: chart.bg, border: `1px solid ${chart.border}`, color: chart.fg, borderRadius: '14px' }}
                     />
-                    <Bar dataKey="revenue" fill="#C6FF3D" radius={[6, 6, 0, 0]} />
+                    <Bar dataKey="revenue" fill={chart.accent} radius={[8, 8, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>

@@ -1,4 +1,7 @@
+import hmac
+import secrets
 from datetime import timedelta
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import or_, select
@@ -10,6 +13,9 @@ from app.core.permissions import ALL_PERMISSION_KEYS
 from app.core.rate_limit import client_ip, rate_limiter
 from app.core.security import (
     create_access_token,
+    create_challenge_token,
+    decode_challenge_token,
+    generate_otp_code,
     generate_secure_token,
     get_active_membership,
     get_current_user,
@@ -20,40 +26,157 @@ from app.core.security import (
     utcnow,
     verify_password,
 )
+from app.core.totp import (
+    build_totp_uri,
+    decrypt_totp_secret,
+    encrypt_totp_secret,
+    generate_recovery_codes,
+    generate_totp_secret,
+    hash_recovery_code,
+    verify_totp_code,
+)
 from app.models.entities import (
     AdminProfile,
+    ContactChangeRequest,
     CustomerProfile,
     MembershipRequest,
+    PasswordResetToken,
     Permission,
+    RecoveryCode,
     RefreshToken,
     StaffInvitation,
     StaffPermission,
     User,
 )
 from app.models.enums import (
-    MembershipRequestStatus,
     OtpPurpose,
     StaffInvitationStatus,
     UserRole,
 )
-from app.schemas.requests import InvitationAcceptRequest, InvitationVerifyResponse
 from app.schemas.auth import (
     AuthTokenResponse,
+    ChangePasswordRequest,
+    ContactChangeConfirmRequest,
+    ContactChangeCreateRequest,
+    ContactChangeCreateResponse,
     LoginRequest,
     OtpSendResponse,
     PasswordResetConfirmRequest,
+    PasswordResetLinkConfirmRequest,
+    PasswordResetLinkRequest,
+    PasswordResetLinkResponse,
     RefreshRequest,
     RegisterRequest,
     SendOtpRequest,
+    SessionItemResponse,
+    TwoFactorDisableRequest,
+    TwoFactorEnableRequest,
+    TwoFactorEnableResponse,
+    TwoFactorEnrollRequest,
+    TwoFactorEnrollResponse,
+    TwoFactorRegenerateRecoveryRequest,
+    TwoFactorVerifyRequest,
     UserSummary,
     VerifyOtpRequest,
 )
 from app.schemas.common import MessageResponse
+from app.schemas.requests import InvitationAcceptRequest, InvitationVerifyResponse
 from app.services.audit import record_audit_log
-from app.services.otp_service import _normalize_target, issue_otp, verify_otp_code
+from app.services.notification_service import send_email_sync
+from app.services.otp_service import _mask_target, _normalize_target, issue_otp, verify_otp_code
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
-settings = get_settings()
+
+# Pre-computed dummy Argon2 hash used to equalize login timing for unknown accounts.
+_DUMMY_PASSWORD_HASH = hash_password("dummy-timing-equalizer-never-matches-123!")
+
+
+def _ensure_utc(dt):
+    now = utcnow()
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=now.tzinfo)
+
+
+def _is_dev_hint_enabled() -> bool:
+    cfg = get_settings()
+    return cfg.ENVIRONMENT.lower() == "development" and bool(cfg.OTP_DEV_LOG_ONLY)
+
+
+def _check_cookie_csrf_origin(request: Request) -> None:
+    """Reject cross-site cookie-authenticated state-changing requests from untrusted Origins.
+
+    1. If Origin header is present -> must match CORS_ORIGINS exactly.
+    2. Else if Referer header is present -> scheme://netloc must match CORS_ORIGINS.
+    3. Else in production -> require X-Requested-With header to block blind form CSRF.
+    """
+    from urllib.parse import urlparse
+
+    cfg = get_settings()
+    allowed = {o.rstrip("/").lower() for o in cfg.CORS_ORIGINS}
+    origin = request.headers.get("origin")
+    if origin:
+        if origin.rstrip("/").lower() not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin request blocked.",
+            )
+        return
+
+    referer = request.headers.get("referer")
+    if referer:
+        parsed = urlparse(referer)
+        ref_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/").lower()
+        if ref_origin not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin request blocked.",
+            )
+        return
+
+    if cfg.ENVIRONMENT.lower() == "production":
+        if request.headers.get("x-requested-with", "").lower() != "xmlhttprequest":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing CSRF verification header.",
+            )
+
+
+def _revoke_all_user_tokens(db: Session, user: User) -> int:
+    """Revoke every active refresh token and bump token_version so all JWTs die immediately."""
+    tokens = db.scalars(
+        select(RefreshToken).where(
+            RefreshToken.user_id == user.id,
+            RefreshToken.revoked_at.is_(None),
+        )
+    ).all()
+    now = utcnow()
+    for t in tokens:
+        t.revoked_at = now
+    user.token_version = int(user.token_version or 0) + 1
+    return len(tokens)
+
+
+def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
+    cfg = get_settings()
+    response.set_cookie(
+        key="refresh_token",
+        value=raw_refresh,
+        httponly=True,
+        secure=cfg.COOKIE_SECURE,
+        samesite=cfg.COOKIE_SAMESITE,
+        max_age=cfg.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        path=f"{cfg.API_V1_PREFIX}/auth",
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    cfg = get_settings()
+    response.delete_cookie(
+        key="refresh_token",
+        path=f"{cfg.API_V1_PREFIX}/auth",
+        httponly=True,
+        secure=cfg.COOKIE_SECURE,
+        samesite=cfg.COOKIE_SAMESITE,
+    )
 
 
 def _build_user_summary(user: User, db: Session | None = None) -> UserSummary:
@@ -107,6 +230,8 @@ def _build_user_summary(user: User, db: Session | None = None) -> UserSummary:
         is_mobile_verified=user.is_mobile_verified,
         is_email_verified=user.is_email_verified,
         profile_completed=profile_completed,
+        totp_enabled=bool(user.totp_enabled),
+        must_change_password=bool(user.must_change_password),
         permissions=perms,
         has_active_membership=has_active,
         access_stage=access_stage,
@@ -114,30 +239,39 @@ def _build_user_summary(user: User, db: Session | None = None) -> UserSummary:
     )
 
 
-def _issue_session_tokens(db: Session, user: User, response: Response) -> AuthTokenResponse:
-    access_token, expires_in = create_access_token(user.id, user.role)
+def _issue_session_tokens(
+    db: Session,
+    user: User,
+    response: Response,
+    request: Request | None = None,
+    *,
+    family_id: str | None = None,
+) -> AuthTokenResponse:
+    cfg = get_settings()
+    access_token, expires_in = create_access_token(
+        user.id, user.role, int(user.token_version or 0)
+    )
     raw_refresh = generate_secure_token(48)
     refresh_hash = hash_token(raw_refresh)
+    fam = family_id or secrets.token_hex(16)
+    ua = (request.headers.get("user-agent", "")[:250] or None) if request else None
+    ip = client_ip(request) if request else None
+
     db.add(
         RefreshToken(
             user_id=user.id,
             token_hash=refresh_hash,
-            expires_at=utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+            family_id=fam,
+            user_agent=ua,
+            ip_address=ip,
+            expires_at=utcnow() + timedelta(days=cfg.REFRESH_TOKEN_EXPIRE_DAYS),
         )
     )
     user.last_login_at = utcnow()
     db.commit()
     db.refresh(user)
 
-    response.set_cookie(
-        key="refresh_token",
-        value=raw_refresh,
-        httponly=True,
-        secure=settings.COOKIE_SECURE,
-        samesite=settings.COOKIE_SAMESITE,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
-        path=f"{settings.API_V1_PREFIX}/auth",
-    )
+    _set_refresh_cookie(response, raw_refresh)
     return AuthTokenResponse(
         access_token=access_token,
         refresh_token=raw_refresh,
@@ -146,14 +280,83 @@ def _issue_session_tokens(db: Session, user: User, response: Response) -> AuthTo
     )
 
 
+def _verify_user_2fa_code(db: Session, user: User, raw_code: str) -> tuple[bool, str]:
+    """Verify either a 6-digit TOTP code or a single-use recovery code. Returns (ok, method)."""
+    if not user.totp_enabled or not user.totp_secret_encrypted:
+        return False, "none"
+    cleaned = (raw_code or "").strip()
+    try:
+        secret = decrypt_totp_secret(user.totp_secret_encrypted)
+    except ValueError:
+        return False, "decrypt_error"
+
+    if verify_totp_code(secret, cleaned, window=1):
+        return True, "totp"
+
+    # Fallback: single-use recovery code
+    rc_hash = hash_recovery_code(cleaned)
+    rc_rows = db.scalars(
+        select(RecoveryCode).where(
+            RecoveryCode.user_id == user.id,
+            RecoveryCode.used_at.is_(None),
+        )
+    ).all()
+    for rc in rc_rows:
+        if hmac.compare_digest(rc.code_hash, rc_hash):
+            rc.used_at = utcnow()
+            db.flush()
+            return True, "recovery_code"
+    return False, "invalid"
+
+
+def _store_new_recovery_codes(db: Session, user: User, count: int = 10) -> list[str]:
+    # Invalidate any previously issued unused recovery codes
+    old_codes = db.scalars(
+        select(RecoveryCode).where(
+            RecoveryCode.user_id == user.id,
+            RecoveryCode.used_at.is_(None),
+        )
+    ).all()
+    now = utcnow()
+    for oc in old_codes:
+        oc.used_at = now
+
+    raw_codes = generate_recovery_codes(count)
+    for code in raw_codes:
+        db.add(RecoveryCode(user_id=user.id, code_hash=hash_recovery_code(code)))
+    db.flush()
+    return raw_codes
+
+
+# ---------------------------------------------------------------------------
+# OTP Endpoints
+# ---------------------------------------------------------------------------
 @router.post("/send-otp", response_model=OtpSendResponse)
 def send_otp(payload: SendOtpRequest, request: Request, db: Session = Depends(get_db)):
-    rate_limiter.check(f"otp:{client_ip(request)}:{payload.target}", max_requests=5, window_seconds=300)
-    _, dev_hint = issue_otp(db, payload.target, payload.purpose)
+    cfg = get_settings()
+    ip = client_ip(request)
+    rate_limiter.check(f"otp_ip:{ip}", max_requests=cfg.OTP_PER_IP_MAX_PER_HOUR, window_seconds=3600)
+    rate_limiter.check(
+        f"otp_target:{_normalize_target(payload.target)}",
+        max_requests=cfg.OTP_PER_ACCOUNT_MAX_PER_HOUR,
+        window_seconds=3600,
+    )
+
+    norm = _normalize_target(payload.target)
+    suppress = False
+    if payload.purpose == OtpPurpose.PASSWORD_RESET:
+        # User-enumeration protection: do not reveal whether account exists
+        exists = db.scalar(select(User.id).where(or_(User.email == norm, User.phone == norm)))
+        if exists is None:
+            suppress = True
+
+    _, dev_hint = issue_otp(
+        db, payload.target, payload.purpose, ip_address=ip, suppress_delivery=suppress
+    )
     db.commit()
     return OtpSendResponse(
-        message="Verification code sent successfully.",
-        expires_in_seconds=settings.OTP_EXPIRE_MINUTES * 60,
+        message="If the account is eligible, a verification code has been sent.",
+        expires_in_seconds=cfg.OTP_EXPIRE_MINUTES * 60,
         dev_otp_hint=dev_hint,
     )
 
@@ -165,7 +368,8 @@ def verify_otp(
     current_user: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
-    rate_limiter.check(f"otp_verify:{client_ip(request)}", max_requests=15, window_seconds=300)
+    ip = client_ip(request)
+    rate_limiter.check(f"otp_verify:{ip}", max_requests=15, window_seconds=300)
     norm = _normalize_target(payload.target)
 
     # Prevent unauthenticated or cross-account mobile/email verification
@@ -181,7 +385,7 @@ def verify_otp(
                 detail="You can only verify your own registered mobile number or email.",
             )
 
-    verify_otp_code(db, payload.target, payload.purpose, payload.code)
+    verify_otp_code(db, payload.target, payload.purpose, payload.code, ip_address=ip)
 
     if payload.purpose == OtpPurpose.VERIFY_MOBILE and current_user is not None:
         if "@" in norm:
@@ -192,6 +396,9 @@ def verify_otp(
     return MessageResponse(message="OTP verified successfully.")
 
 
+# ---------------------------------------------------------------------------
+# Registration & Login (with brute-force protection & 2FA challenge)
+# ---------------------------------------------------------------------------
 @router.post("/register", response_model=AuthTokenResponse, status_code=status.HTTP_201_CREATED)
 def register_customer(
     payload: RegisterRequest,
@@ -233,10 +440,10 @@ def register_customer(
         action="CUSTOMER_REGISTERED",
         entity_type="User",
         entity_id=user.id,
-        new_value={"email": user.email, "phone": user.phone},
+        new_value={"email": user.email, "phone": _mask_target(user.phone)},
         ip_address=client_ip(request),
     )
-    return _issue_session_tokens(db, user, response)
+    return _issue_session_tokens(db, user, response, request)
 
 
 @router.post("/login", response_model=AuthTokenResponse)
@@ -246,7 +453,10 @@ def login(
     response: Response,
     db: Session = Depends(get_db),
 ):
-    rate_limiter.check(f"login:{client_ip(request)}", max_requests=15, window_seconds=300)
+    cfg = get_settings()
+    ip = client_ip(request)
+    rate_limiter.check(f"login:{ip}", max_requests=20, window_seconds=300)
+
     ident = payload.identifier.strip()
     norm_email = ident.lower()
     digits = "".join(ch for ch in ident if ch.isdigit())
@@ -256,16 +466,94 @@ def login(
     else:
         user = db.scalar(select(User).where(or_(User.phone == digits, User.email == norm_email)))
 
-    if user is None or not verify_password(payload.password, user.password_hash):
+    now = utcnow()
+    # Temporary per-account lockout check (never permanent)
+    if user is not None and user.locked_until is not None:
+        locked_until = _ensure_utc(user.locked_until)
+        if locked_until > now:
+            wait = max(1, int((locked_until - now).total_seconds()))
+            record_audit_log(
+                db,
+                actor=None,
+                action="LOGIN_BLOCKED_LOCKED",
+                entity_type="User",
+                entity_id=user.id,
+                new_value={"identifier": _mask_target(ident)},
+                ip_address=ip,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Account temporarily locked due to repeated failed attempts. Try again in {wait} seconds.",
+            )
+        else:
+            user.locked_until = None
+            user.failed_login_attempts = 0
+
+    if user is None:
+        # Equalize timing to mitigate user enumeration
+        verify_password(payload.password, _DUMMY_PASSWORD_HASH)
+        record_audit_log(
+            db,
+            actor=None,
+            action="LOGIN_FAILED",
+            entity_type="User",
+            new_value={"identifier": _mask_target(ident), "reason": "unknown_account"},
+            ip_address=ip,
+        )
+        db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email/mobile or password.",
         )
 
-    if not user.is_active:
+    if not verify_password(payload.password, user.password_hash):
+        user.failed_login_attempts = int(user.failed_login_attempts or 0) + 1
+        if user.failed_login_attempts >= cfg.LOGIN_MAX_FAILED_ATTEMPTS:
+            # Progressive temporary lockout capped at 60 minutes (never permanent DoS)
+            multiplier = min(4, max(1, (user.failed_login_attempts // cfg.LOGIN_MAX_FAILED_ATTEMPTS)))
+            lock_minutes = min(60, cfg.LOGIN_LOCKOUT_MINUTES * multiplier)
+            user.locked_until = now + timedelta(minutes=lock_minutes)
+            record_audit_log(
+                db,
+                actor=None,
+                action="ACCOUNT_LOCKED",
+                entity_type="User",
+                entity_id=user.id,
+                new_value={"attempts": user.failed_login_attempts, "lock_minutes": lock_minutes},
+                ip_address=ip,
+            )
+        else:
+            record_audit_log(
+                db,
+                actor=None,
+                action="LOGIN_FAILED",
+                entity_type="User",
+                entity_id=user.id,
+                new_value={"attempts": user.failed_login_attempts},
+                ip_address=ip,
+            )
+        db.commit()
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This account has been deactivated. Contact gym support.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email/mobile or password.",
+        )
+
+    # Generic 401 on deactivated account to avoid leaking account existence/state
+    if not user.is_active:
+        record_audit_log(
+            db,
+            actor=None,
+            action="LOGIN_FAILED",
+            entity_type="User",
+            entity_id=user.id,
+            new_value={"reason": "deactivated"},
+            ip_address=ip,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email/mobile or password.",
         )
 
     if payload.portal == "admin" and user.role == UserRole.CUSTOMER:
@@ -279,17 +567,368 @@ def login(
             detail="Please use the Admin Portal to sign in with a staff or owner account.",
         )
 
-    if user.role in (UserRole.OWNER, UserRole.STAFF):
+    # Reset failed login counter on verified password
+    user.failed_login_attempts = 0
+    user.locked_until = None
+
+    # Mandatory/enabled 2FA gate for OWNER (and enabled/required STAFF)
+    if user.totp_enabled:
+        challenge = create_challenge_token(user.id, "2fa_challenge", expire_minutes=5)
+        db.commit()
+        return AuthTokenResponse(
+            requires_2fa=True,
+            enrollment_required=False,
+            challenge_token=challenge,
+        )
+
+    needs_enrollment = (
+        (user.role == UserRole.OWNER and cfg.ENFORCE_OWNER_2FA)
+        or (user.role == UserRole.STAFF and cfg.REQUIRE_STAFF_2FA)
+    )
+    if needs_enrollment:
+        challenge = create_challenge_token(user.id, "2fa_enroll", expire_minutes=10)
+        db.commit()
+        return AuthTokenResponse(
+            requires_2fa=True,
+            enrollment_required=True,
+            challenge_token=challenge,
+        )
+
+    action_name = (
+        "OWNER_LOGIN"
+        if user.role == UserRole.OWNER
+        else ("STAFF_LOGIN" if user.role == UserRole.STAFF else "CUSTOMER_LOGIN")
+    )
+    record_audit_log(
+        db,
+        actor=user,
+        action=action_name,
+        entity_type="User",
+        entity_id=user.id,
+        ip_address=ip,
+    )
+    return _issue_session_tokens(db, user, response, request)
+
+
+# ---------------------------------------------------------------------------
+# Two-Factor Authentication (TOTP + Single-Use Recovery Codes)
+# ---------------------------------------------------------------------------
+def _resolve_2fa_user(
+    db: Session,
+    challenge_token: str | None,
+    current_user: User | None,
+    allowed_purposes: tuple[str, ...],
+) -> tuple[User, bool]:
+    """Return (user, is_challenge_flow) from either a restricted challenge token or active session."""
+    if challenge_token:
+        payload = decode_challenge_token(challenge_token, allowed_purposes)
+        user = db.get(User, UUID(payload["sub"]))
+        if user is None or not user.is_active:
+            raise HTTPException(status_code=401, detail="Account unavailable.")
+        return user, True
+    if current_user is not None:
+        return current_user, False
+    raise HTTPException(status_code=401, detail="Authentication or verification challenge required.")
+
+
+@router.post("/2fa/enroll", response_model=TwoFactorEnrollResponse)
+def two_factor_enroll(
+    payload: TwoFactorEnrollRequest,
+    request: Request,
+    current_user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    rate_limiter.check(f"2fa_enroll:{client_ip(request)}", max_requests=10, window_seconds=300)
+    user, _ = _resolve_2fa_user(db, payload.challenge_token, current_user, ("2fa_enroll",))
+    if user.totp_enabled:
+        raise HTTPException(status_code=400, detail="Two-factor authentication is already enabled.")
+
+    raw_secret = generate_totp_secret()
+    user.totp_secret_encrypted = encrypt_totp_secret(raw_secret)
+    user.totp_enabled = False
+    user.totp_verified_at = None
+    db.commit()
+
+    cfg = get_settings()
+    return TwoFactorEnrollResponse(
+        secret=raw_secret,
+        otpauth_uri=build_totp_uri(raw_secret, user.email, cfg.APP_NAME),
+        issuer=cfg.APP_NAME,
+        account_email=user.email,
+    )
+
+
+@router.post("/2fa/enable", response_model=TwoFactorEnableResponse)
+def two_factor_enable(
+    payload: TwoFactorEnableRequest,
+    request: Request,
+    response: Response,
+    current_user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    ip = client_ip(request)
+    rate_limiter.check(f"2fa_enable:{ip}", max_requests=10, window_seconds=300)
+    user, is_challenge = _resolve_2fa_user(db, payload.challenge_token, current_user, ("2fa_enroll",))
+    if user.totp_enabled:
+        raise HTTPException(status_code=400, detail="Two-factor authentication is already enabled.")
+    if not user.totp_secret_encrypted:
+        raise HTTPException(status_code=400, detail="Start 2FA enrollment first.")
+
+    secret = decrypt_totp_secret(user.totp_secret_encrypted)
+    if not verify_totp_code(secret, payload.code, window=1):
         record_audit_log(
             db,
             actor=user,
-            action="OWNER_LOGIN" if user.role == UserRole.OWNER else "STAFF_LOGIN",
+            action="2FA_ENABLE_FAILED",
             entity_type="User",
             entity_id=user.id,
-            ip_address=client_ip(request),
+            ip_address=ip,
         )
+        db.commit()
+        raise HTTPException(status_code=400, detail="Invalid authenticator code. Please try again.")
 
-    return _issue_session_tokens(db, user, response)
+    user.totp_enabled = True
+    user.totp_verified_at = utcnow()
+    recovery_codes = _store_new_recovery_codes(db, user, count=10)
+    record_audit_log(
+        db,
+        actor=user,
+        action="2FA_ENABLED",
+        entity_type="User",
+        entity_id=user.id,
+        new_value={"role": user.role.value},
+        ip_address=ip,
+    )
+    auth_resp = _issue_session_tokens(db, user, response, request) if is_challenge else None
+    if not is_challenge:
+        db.commit()
+    return TwoFactorEnableResponse(
+        message="Two-factor authentication enabled. Save your recovery codes securely.",
+        recovery_codes=recovery_codes,
+        auth=auth_resp,
+    )
+
+
+@router.post("/2fa/verify", response_model=AuthTokenResponse)
+def two_factor_verify(
+    payload: TwoFactorVerifyRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    ip = client_ip(request)
+    rate_limiter.check(f"2fa_verify:{ip}", max_requests=10, window_seconds=300)
+    claims = decode_challenge_token(payload.challenge_token, ("2fa_challenge",))
+    user = db.get(User, UUID(claims["sub"]))
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="Account unavailable.")
+
+    rate_limiter.check_blocked(f"2fa_block:{user.id}")
+    rate_limiter.check(f"2fa_user:{user.id}", max_requests=8, window_seconds=300)
+
+    ok, method = _verify_user_2fa_code(db, user, payload.code)
+    if not ok:
+        record_audit_log(
+            db,
+            actor=None,
+            action="2FA_VERIFY_FAILED",
+            entity_type="User",
+            entity_id=user.id,
+            new_value={"reason": method},
+            ip_address=ip,
+        )
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid authenticator or recovery code.")
+
+    action_name = (
+        "OWNER_LOGIN"
+        if user.role == UserRole.OWNER
+        else ("STAFF_LOGIN" if user.role == UserRole.STAFF else "CUSTOMER_LOGIN")
+    )
+    record_audit_log(
+        db,
+        actor=user,
+        action=action_name,
+        entity_type="User",
+        entity_id=user.id,
+        new_value={"mfa_method": method},
+        ip_address=ip,
+    )
+    return _issue_session_tokens(db, user, response, request)
+
+
+@router.post("/2fa/disable", response_model=MessageResponse)
+def two_factor_disable(
+    payload: TwoFactorDisableRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cfg = get_settings()
+    ip = client_ip(request)
+    if current_user.role == UserRole.OWNER and cfg.ENFORCE_OWNER_2FA:
+        raise HTTPException(
+            status_code=403,
+            detail="Two-factor authentication is mandatory for the Owner account and cannot be disabled.",
+        )
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+    ok, _ = _verify_user_2fa_code(db, current_user, payload.code)
+    if not ok:
+        raise HTTPException(status_code=401, detail="Invalid authenticator or recovery code.")
+
+    current_user.totp_enabled = False
+    current_user.totp_secret_encrypted = None
+    current_user.totp_verified_at = None
+    record_audit_log(
+        db,
+        actor=current_user,
+        action="2FA_DISABLED",
+        entity_type="User",
+        entity_id=current_user.id,
+        ip_address=ip,
+    )
+    db.commit()
+    return MessageResponse(message="Two-factor authentication disabled.")
+
+
+@router.post("/2fa/recovery-codes/regenerate", response_model=TwoFactorEnableResponse)
+def two_factor_regenerate_recovery_codes(
+    payload: TwoFactorRegenerateRecoveryRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not current_user.totp_enabled:
+        raise HTTPException(status_code=400, detail="Two-factor authentication is not enabled.")
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+    ok, method = _verify_user_2fa_code(db, current_user, payload.code)
+    if not ok or method != "totp":
+        raise HTTPException(status_code=401, detail="Valid authenticator TOTP code required.")
+
+    new_codes = _store_new_recovery_codes(db, current_user, count=10)
+    record_audit_log(
+        db,
+        actor=current_user,
+        action="2FA_RECOVERY_CODES_REGENERATED",
+        entity_type="User",
+        entity_id=current_user.id,
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    return TwoFactorEnableResponse(
+        message="New recovery codes generated. Previous codes are now invalid.",
+        recovery_codes=new_codes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CSPRNG Password Reset (Link-Based) + Legacy OTP Reset + Password Change
+# ---------------------------------------------------------------------------
+@router.post("/password-reset/request", response_model=PasswordResetLinkResponse)
+def request_password_reset_link(
+    payload: PasswordResetLinkRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    cfg = get_settings()
+    ip = client_ip(request)
+    email = payload.email.lower().strip()
+    rate_limiter.check(f"pwreset_ip:{ip}", max_requests=10, window_seconds=900)
+    rate_limiter.check(f"pwreset_email:{email}", max_requests=3, window_seconds=900)
+
+    user = db.scalar(select(User).where(User.email == email))
+    dev_token: str | None = None
+    if user is not None and user.is_active:
+        now = utcnow()
+        # Invalidate prior unused reset tokens
+        prior = db.scalars(
+            select(PasswordResetToken).where(
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.consumed_at.is_(None),
+            )
+        ).all()
+        for row in prior:
+            row.consumed_at = now
+
+        raw_token = secrets.token_urlsafe(32)  # 256-bit CSPRNG token
+        db.add(
+            PasswordResetToken(
+                user_id=user.id,
+                token_hash=hash_token(raw_token),
+                expires_at=now + timedelta(minutes=cfg.PASSWORD_RESET_EXPIRE_MINUTES),
+            )
+        )
+        reset_url = f"{cfg.FRONTEND_BASE_URL.rstrip('/')}/reset-password?token={raw_token}"
+        send_email_sync(
+            user.email,
+            f"{cfg.APP_NAME} - Password Reset Request",
+            f"Reset your password using this single-use link (expires in {cfg.PASSWORD_RESET_EXPIRE_MINUTES} minutes):\n\n{reset_url}\n\nIf you did not request this, ignore this email.",
+        )
+        record_audit_log(
+            db,
+            actor=None,
+            action="PASSWORD_RESET_REQUESTED",
+            entity_type="User",
+            entity_id=user.id,
+            ip_address=ip,
+        )
+        db.commit()
+        if _is_dev_hint_enabled():
+            dev_token = raw_token
+
+    return PasswordResetLinkResponse(
+        message="If an account matches that email, a password reset link has been sent.",
+        dev_reset_token=dev_token,
+    )
+
+
+@router.post("/password-reset/confirm", response_model=MessageResponse)
+def confirm_password_reset_link(
+    payload: PasswordResetLinkConfirmRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    ip = client_ip(request)
+    rate_limiter.check(f"pwreset_confirm:{ip}", max_requests=10, window_seconds=300)
+
+    token_hash = hash_token(payload.token.strip())
+    rec = db.scalar(
+        select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash)
+    )
+    now = utcnow()
+    if rec is None or rec.consumed_at is not None or _ensure_utc(rec.expires_at) < now:
+        raise HTTPException(status_code=400, detail="Invalid or expired password reset link.")
+
+    user = db.get(User, rec.user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=400, detail="Invalid or expired password reset link.")
+
+    rec.consumed_at = now
+    user.password_hash = hash_password(payload.new_password)
+    user.password_changed_at = now
+    user.must_change_password = False
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    _revoke_all_user_tokens(db, user)
+
+    record_audit_log(
+        db,
+        actor=user,
+        action="PASSWORD_RESET",
+        entity_type="User",
+        entity_id=user.id,
+        new_value={"method": "csprng_link"},
+        ip_address=ip,
+    )
+    db.commit()
+    send_email_sync(
+        user.email,
+        f"{get_settings().APP_NAME} - Your password was changed",
+        "Your password was successfully reset and all previous sessions were signed out. If this wasn't you, contact support immediately.",
+    )
+    return MessageResponse(message="Password updated successfully. Please sign in.")
 
 
 @router.post("/reset-password", response_model=MessageResponse)
@@ -298,36 +937,206 @@ def reset_password(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    rate_limiter.check(f"reset:{client_ip(request)}", max_requests=10, window_seconds=300)
-    verify_otp_code(db, payload.target, OtpPurpose.PASSWORD_RESET, payload.otp_code)
+    """Legacy OTP-based reset hardened against enumeration and session persistence."""
+    ip = client_ip(request)
+    rate_limiter.check(f"reset:{ip}", max_requests=10, window_seconds=300)
+    verify_otp_code(db, payload.target, OtpPurpose.PASSWORD_RESET, payload.otp_code, ip_address=ip)
 
     norm = _normalize_target(payload.target)
     user = db.scalar(select(User).where(or_(User.email == norm, User.phone == norm)))
-    if user is None:
-        raise HTTPException(status_code=404, detail="No account matches that email or mobile number.")
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
 
-    user.password_hash = hash_password(payload.new_password)
-    # Revoke all active refresh tokens on password reset
-    tokens = db.scalars(
-        select(RefreshToken).where(
-            RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None)
-        )
-    ).all()
     now = utcnow()
-    for t in tokens:
-        t.revoked_at = now
+    user.password_hash = hash_password(payload.new_password)
+    user.password_changed_at = now
+    user.must_change_password = False
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    _revoke_all_user_tokens(db, user)
+
     record_audit_log(
         db,
         actor=user,
         action="PASSWORD_RESET",
         entity_type="User",
         entity_id=user.id,
-        ip_address=client_ip(request),
+        new_value={"method": "otp"},
+        ip_address=ip,
     )
     db.commit()
+    send_email_sync(
+        user.email,
+        f"{get_settings().APP_NAME} - Your password was changed",
+        "Your password was successfully reset and all active sessions were revoked.",
+    )
     return MessageResponse(message="Password updated successfully. Please sign in.")
 
 
+@router.post("/change-password", response_model=AuthTokenResponse)
+def change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+    if payload.new_password == payload.current_password:
+        raise HTTPException(status_code=400, detail="New password must differ from current password.")
+
+    current_user.password_hash = hash_password(payload.new_password)
+    current_user.password_changed_at = utcnow()
+    current_user.must_change_password = False
+    _revoke_all_user_tokens(db, current_user)
+    record_audit_log(
+        db,
+        actor=current_user,
+        action="PASSWORD_CHANGED",
+        entity_type="User",
+        entity_id=current_user.id,
+        ip_address=client_ip(request),
+    )
+    send_email_sync(
+        current_user.email,
+        f"{get_settings().APP_NAME} - Security Alert: Password Changed",
+        "Your account password was changed and all other active sessions were signed out.",
+    )
+    return _issue_session_tokens(db, current_user, response, request)
+
+
+# ---------------------------------------------------------------------------
+# Verified Email / Mobile Change
+# ---------------------------------------------------------------------------
+@router.post("/change-contact/request", response_model=ContactChangeCreateResponse)
+def request_contact_change(
+    payload: ContactChangeCreateRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ip = client_ip(request)
+    rate_limiter.check(f"contact_change:{current_user.id}", max_requests=5, window_seconds=900)
+
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+
+    # Extra verification for OWNER account changes
+    if current_user.role == UserRole.OWNER and current_user.totp_enabled:
+        ok, _ = _verify_user_2fa_code(db, current_user, payload.totp_code or "")
+        if not ok:
+            raise HTTPException(status_code=401, detail="Valid 2FA code required for owner account changes.")
+
+    if payload.contact_type == "email":
+        new_val = payload.new_value.strip().lower()
+        if "@" not in new_val:
+            raise HTTPException(status_code=400, detail="Enter a valid email address.")
+        if db.scalar(select(User).where(User.email == new_val, User.id != current_user.id)):
+            raise HTTPException(status_code=409, detail="This email address is already registered.")
+    else:
+        new_val = "".join(ch for ch in payload.new_value if ch.isdigit())
+        if len(new_val) < 10 or len(new_val) > 15:
+            raise HTTPException(status_code=400, detail="Enter a valid 10-15 digit mobile number.")
+        if db.scalar(select(User).where(User.phone == new_val, User.id != current_user.id)):
+            raise HTTPException(status_code=409, detail="This mobile number is already registered.")
+
+    now = utcnow()
+    code = generate_otp_code(6)
+    req = ContactChangeRequest(
+        user_id=current_user.id,
+        field=payload.contact_type,
+        new_value=new_val,
+        code_hash=hash_token(f"{current_user.id}:{payload.contact_type}:{new_val}:{code}"),
+        expires_at=now + timedelta(minutes=10),
+    )
+    db.add(req)
+    db.commit()
+    db.refresh(req)
+
+    if payload.contact_type == "email":
+        send_email_sync(
+            new_val,
+            f"{get_settings().APP_NAME} - Verify Your New Email",
+            f"Your email change verification code is {code}. It expires in 10 minutes.",
+        )
+
+    dev_hint = code if _is_dev_hint_enabled() else None
+    return ContactChangeCreateResponse(
+        request_id=req.id,
+        message=f"Verification code sent to your new {payload.contact_type}.",
+        expires_in_seconds=600,
+        dev_code_hint=dev_hint,
+    )
+
+
+@router.post("/change-contact/confirm", response_model=UserSummary)
+def confirm_contact_change(
+    payload: ContactChangeConfirmRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    req = db.get(ContactChangeRequest, payload.request_id)
+    now = utcnow()
+    if req is None or req.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Verification request not found.")
+    if req.consumed_at is not None or _ensure_utc(req.expires_at) < now:
+        raise HTTPException(status_code=400, detail="Verification request expired or already used.")
+    if req.attempts >= 5:
+        raise HTTPException(status_code=429, detail="Maximum verification attempts exceeded.")
+
+    expected_hash = hash_token(
+        f"{current_user.id}:{req.field}:{req.new_value}:{payload.code.strip()}"
+    )
+    if not hmac.compare_digest(req.code_hash, expected_hash):
+        req.attempts += 1
+        db.commit()
+        raise HTTPException(status_code=400, detail="Invalid verification code.")
+
+    old_email = current_user.email
+    old_phone = current_user.phone
+    if req.field == "email":
+        if db.scalar(select(User).where(User.email == req.new_value, User.id != current_user.id)):
+            raise HTTPException(status_code=409, detail="This email address is already registered.")
+        current_user.email = req.new_value
+        current_user.is_email_verified = True
+        prev_val = old_email
+    else:
+        if db.scalar(select(User).where(User.phone == req.new_value, User.id != current_user.id)):
+            raise HTTPException(status_code=409, detail="This mobile number is already registered.")
+        current_user.phone = req.new_value
+        current_user.is_mobile_verified = True
+        prev_val = _mask_target(old_phone)
+
+    req.consumed_at = now
+    record_audit_log(
+        db,
+        actor=current_user,
+        action="CONTACT_CHANGED",
+        entity_type="User",
+        entity_id=current_user.id,
+        previous_value={req.field: prev_val},
+        new_value={
+            req.field: req.new_value if req.field == "email" else _mask_target(req.new_value)
+        },
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    db.refresh(current_user)
+
+    # Notify previous verified email contact
+    send_email_sync(
+        old_email,
+        f"{get_settings().APP_NAME} - Account {req.field.title()} Changed",
+        f"Your account {req.field} was updated. If you did not authorize this change, contact support immediately.",
+    )
+    return _build_user_summary(current_user, db)
+
+
+# ---------------------------------------------------------------------------
+# Refresh Token Rotation with Reuse Detection, Logout & Active Sessions
+# ---------------------------------------------------------------------------
 @router.post("/refresh", response_model=AuthTokenResponse)
 def refresh_tokens(
     request: Request,
@@ -335,7 +1144,11 @@ def refresh_tokens(
     payload: RefreshRequest | None = None,
     db: Session = Depends(get_db),
 ):
-    raw_token = (payload.refresh_token if payload else None) or request.cookies.get("refresh_token")
+    body_token = payload.refresh_token if payload else None
+    cookie_token = request.cookies.get("refresh_token")
+    if not body_token and cookie_token:
+        _check_cookie_csrf_origin(request)
+    raw_token = body_token or cookie_token
     if not raw_token:
         raise HTTPException(status_code=401, detail="Refresh token missing.")
 
@@ -343,12 +1156,40 @@ def refresh_tokens(
     rt = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == token_hash))
     now = utcnow()
 
-    if rt is None or rt.revoked_at is not None:
+    if rt is None:
         raise HTTPException(status_code=401, detail="Refresh token invalid or revoked.")
 
-    expires = rt.expires_at
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=now.tzinfo)
+    # Reuse detection: an already-rotated/revoked token was presented again!
+    if rt.revoked_at is not None:
+        user = db.get(User, rt.user_id)
+        if rt.family_id:
+            family_tokens = db.scalars(
+                select(RefreshToken).where(
+                    RefreshToken.family_id == rt.family_id,
+                    RefreshToken.revoked_at.is_(None),
+                )
+            ).all()
+            for ft in family_tokens:
+                ft.revoked_at = now
+        if user is not None:
+            user.token_version = int(user.token_version or 0) + 1
+            record_audit_log(
+                db,
+                actor=None,
+                action="REFRESH_TOKEN_REUSE_DETECTED",
+                entity_type="User",
+                entity_id=user.id,
+                new_value={"family_id": rt.family_id},
+                ip_address=client_ip(request),
+            )
+        db.commit()
+        _clear_refresh_cookie(response)
+        raise HTTPException(
+            status_code=401,
+            detail="Session invalidated due to token reuse. Please sign in again.",
+        )
+
+    expires = _ensure_utc(rt.expires_at)
     if expires < now:
         rt.revoked_at = now
         db.commit()
@@ -358,30 +1199,29 @@ def refresh_tokens(
     if user is None or not user.is_active:
         raise HTTPException(status_code=401, detail="Account unavailable.")
 
-    # Rotate refresh token
+    # Rotate refresh token within the same family
+    cfg = get_settings()
     new_raw = generate_secure_token(48)
     new_hash = hash_token(new_raw)
+    fam = rt.family_id or secrets.token_hex(16)
     rt.revoked_at = now
     rt.replaced_by_hash = new_hash
     db.add(
         RefreshToken(
             user_id=user.id,
             token_hash=new_hash,
-            expires_at=now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+            family_id=fam,
+            user_agent=request.headers.get("user-agent", "")[:250] or rt.user_agent,
+            ip_address=client_ip(request),
+            expires_at=now + timedelta(days=cfg.REFRESH_TOKEN_EXPIRE_DAYS),
         )
     )
-    access_token, expires_in = create_access_token(user.id, user.role)
+    access_token, expires_in = create_access_token(
+        user.id, user.role, int(user.token_version or 0)
+    )
     db.commit()
 
-    response.set_cookie(
-        key="refresh_token",
-        value=new_raw,
-        httponly=True,
-        secure=settings.COOKIE_SECURE,
-        samesite=settings.COOKIE_SAMESITE,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
-        path=f"{settings.API_V1_PREFIX}/auth",
-    )
+    _set_refresh_cookie(response, new_raw)
     return AuthTokenResponse(
         access_token=access_token,
         refresh_token=new_raw,
@@ -397,14 +1237,89 @@ def logout(
     payload: RefreshRequest | None = None,
     db: Session = Depends(get_db),
 ):
-    raw_token = (payload.refresh_token if payload else None) or request.cookies.get("refresh_token")
+    body_token = payload.refresh_token if payload else None
+    cookie_token = request.cookies.get("refresh_token")
+    if not body_token and cookie_token:
+        _check_cookie_csrf_origin(request)
+    raw_token = body_token or cookie_token
     if raw_token:
         rt = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw_token)))
         if rt and rt.revoked_at is None:
             rt.revoked_at = utcnow()
             db.commit()
-    response.delete_cookie(key="refresh_token", path=f"{settings.API_V1_PREFIX}/auth")
+    _clear_refresh_cookie(response)
     return MessageResponse(message="Logged out successfully.")
+
+
+@router.post("/logout-all", response_model=MessageResponse)
+def logout_all_sessions(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    count = _revoke_all_user_tokens(db, current_user)
+    record_audit_log(
+        db,
+        actor=current_user,
+        action="LOGOUT_ALL_SESSIONS",
+        entity_type="User",
+        entity_id=current_user.id,
+        new_value={"revoked_count": count},
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    _clear_refresh_cookie(response)
+    return MessageResponse(message=f"Signed out from all sessions ({count} revoked).")
+
+
+@router.get("/sessions", response_model=list[SessionItemResponse])
+def list_active_sessions(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    now = utcnow()
+    cookie_hash = (
+        hash_token(request.cookies["refresh_token"])
+        if request.cookies.get("refresh_token")
+        else None
+    )
+    sessions = db.scalars(
+        select(RefreshToken)
+        .where(
+            RefreshToken.user_id == current_user.id,
+            RefreshToken.revoked_at.is_(None),
+            RefreshToken.expires_at >= now,
+        )
+        .order_by(RefreshToken.created_at.desc())
+    ).all()
+    return [
+        SessionItemResponse(
+            id=s.id,
+            user_agent=s.user_agent,
+            ip_address=s.ip_address,
+            created_at=s.created_at,
+            expires_at=s.expires_at,
+            is_current=bool(cookie_hash and hmac.compare_digest(s.token_hash, cookie_hash)),
+        )
+        for s in sessions
+    ]
+
+
+@router.delete("/sessions/{session_id}", response_model=MessageResponse)
+def revoke_session(
+    session_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    s = db.get(RefreshToken, session_id)
+    if s is None or s.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if s.revoked_at is None:
+        s.revoked_at = utcnow()
+        db.commit()
+    return MessageResponse(message="Session revoked.")
 
 
 @router.get("/me", response_model=UserSummary)
@@ -412,6 +1327,9 @@ def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db)
     return _build_user_summary(user, db)
 
 
+# ---------------------------------------------------------------------------
+# Staff Invitation Verification & Single-Use Acceptance
+# ---------------------------------------------------------------------------
 def _find_valid_invitation(db: Session, raw_token: str) -> StaffInvitation:
     token_hash = hash_token(raw_token.strip())
     inv = db.scalar(
@@ -424,7 +1342,7 @@ def _find_valid_invitation(db: Session, raw_token: str) -> StaffInvitation:
     if inv.status == StaffInvitationStatus.REVOKED:
         raise HTTPException(status_code=400, detail="This invitation has been revoked.")
     now = utcnow()
-    expires = inv.expires_at if inv.expires_at.tzinfo else inv.expires_at.replace(tzinfo=now.tzinfo)
+    expires = _ensure_utc(inv.expires_at)
     if expires < now or inv.status == StaffInvitationStatus.EXPIRED:
         inv.status = StaffInvitationStatus.EXPIRED
         db.commit()
@@ -458,7 +1376,6 @@ def accept_staff_invitation(
     email = inv.email.lower().strip()
     phone = payload.phone or inv.phone
     if not phone:
-        # Generate a unique placeholder phone only if owner left mobile optional
         raise HTTPException(status_code=400, detail="Please provide a valid 10-15 digit mobile number.")
 
     if db.scalar(select(User).where(User.email == email)):
@@ -487,7 +1404,6 @@ def accept_staff_invitation(
         )
     )
 
-    # Grant exact permissions selected by the owner
     valid_keys = [k for k in (inv.permission_keys or []) if k in ALL_PERMISSION_KEYS]
     if valid_keys:
         perms = db.scalars(select(Permission).where(Permission.permission_key.in_(valid_keys))).all()
@@ -513,4 +1429,4 @@ def accept_staff_invitation(
         new_value={"email": email, "designation": inv.designation, "permissions": valid_keys},
         ip_address=client_ip(request),
     )
-    return _issue_session_tokens(db, staff_user, response)
+    return _issue_session_tokens(db, staff_user, response, request)

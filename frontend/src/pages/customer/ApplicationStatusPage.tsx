@@ -1,263 +1,352 @@
-import React from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
   Clock,
-  ExternalLink,
+  Copy,
+  QrCode,
   ShieldCheck,
+  Upload,
   XCircle,
 } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
+import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
-import { formatDateTime, formatINR, humanizeEnum } from '../../lib/format'
-import { Button, Card, EmptyState, LoadingScreen, StatusBadge } from '../../components/ui'
-import type { CustomerAccessStatus, MembershipRequest } from '../../types'
+import { formatDate, formatINR } from '../../lib/format'
+import { Button, Card, Input, LoadingScreen, Textarea } from '../../components/ui'
+import type { CustomerAccessStatus, MembershipRequestStatus } from '../../types'
 
-const STEPS = [
-  'Account Created',
-  'Membership Plan Selected',
-  'Request Submitted',
-  'Admin Review',
-  'Request Approved',
-  'Payment Link Sent',
-  'Payment Completed',
-  'Admin Confirmation',
-  'Membership Activated',
+const STEPS: Array<{ key: MembershipRequestStatus | 'SUBMITTED'; label: string }> = [
+  { key: 'REQUESTED', label: 'Payment Request Submitted' },
+  { key: 'QR_SENT', label: 'Owner UPI QR Shared' },
+  { key: 'PAYMENT_SUBMITTED', label: 'Proof / UTR Uploaded' },
+  { key: 'UNDER_REVIEW', label: 'Owner Verification' },
+  { key: 'APPROVED', label: 'Approved & Active' },
 ]
 
-function stepProgressFor(status?: string): number {
+function stepIndexFor(status: MembershipRequestStatus): number {
   switch (status) {
-    case 'PENDING_ADMIN_REVIEW':
+    case 'REQUESTED':
+      return 0
+    case 'QR_SENT':
+      return 1
+    case 'PAYMENT_SUBMITTED':
+      return 2
+    case 'UNDER_REVIEW':
       return 3
     case 'APPROVED':
-      return 5
-    case 'PAYMENT_LINK_SENT':
-      return 6
-    case 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION':
-      return 8
-    case 'ACTIVATED':
-      return 9
+      return 4
     default:
-      return 1
+      return -1
   }
 }
 
 export const ApplicationStatusPage: React.FC = () => {
+  const { refreshUser } = useAuth()
   const toast = useToast()
   const qc = useQueryClient()
 
-  const { data: access, isLoading } = useQuery({
-    queryKey: ['my-access-status'],
+  const { data, isLoading } = useQuery({
+    queryKey: ['access-status'],
     queryFn: async () => (await api.get<CustomerAccessStatus>('/customers/me/access-status')).data,
   })
-  const { data: allRequests } = useQuery({
-    queryKey: ['my-membership-requests'],
-    queryFn: async () => (await api.get<MembershipRequest[]>('/membership-requests/me')).data,
-  })
 
-  const cancelMut = useMutation({
-    mutationFn: async (id: string) => api.post(`/membership-requests/${id}/cancel`),
+  const req = data?.latest_request || null
+  const [qrImageUrl, setQrImageUrl] = useState<string | null>(null)
+  const [utrRef, setUtrRef] = useState('')
+  const [proofNotes, setProofNotes] = useState('')
+  const [screenshotFile, setScreenshotFile] = useState<File | null>(null)
+
+  useEffect(() => {
+    if (req?.payment_reference) setUtrRef(req.payment_reference)
+  }, [req?.payment_reference])
+
+  // Fetch authenticated Owner UPI QR code image once shared
+  useEffect(() => {
+    let active = true
+    let objectUrl: string | null = null
+    if (req?.has_qr_code && req.status !== 'REQUESTED') {
+      api
+        .get(`/membership-requests/${req.id}/qr-image`, { responseType: 'blob' })
+        .then((resp) => {
+          if (!active) return
+          objectUrl = URL.createObjectURL(resp.data)
+          setQrImageUrl(objectUrl)
+        })
+        .catch(() => {
+          if (active) setQrImageUrl(null)
+        })
+    } else {
+      setQrImageUrl(null)
+    }
+    return () => {
+      active = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [req?.id, req?.has_qr_code, req?.status])
+
+  const submitProofMut = useMutation({
+    mutationFn: async () => {
+      if (!req) throw new Error('No active request found.')
+      const fd = new FormData()
+      if (utrRef.trim()) fd.append('payment_reference', utrRef.trim())
+      if (proofNotes.trim()) fd.append('proof_notes', proofNotes.trim())
+      if (screenshotFile) fd.append('screenshot', screenshotFile)
+      await api.post(`/membership-requests/${req.id}/submit-proof`, fd, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    },
     onSuccess: () => {
-      toast.info('Membership request cancelled.')
-      qc.invalidateQueries({ queryKey: ['my-access-status'] })
-      qc.invalidateQueries({ queryKey: ['my-membership-requests'] })
+      setScreenshotFile(null)
+      toast.success('Payment proof submitted! Membership activates once the owner verifies your transaction.')
+      qc.invalidateQueries({ queryKey: ['access-status'] })
     },
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
 
-  if (isLoading) return <LoadingScreen label="Loading application status..." />
+  const cancelMut = useMutation({
+    mutationFn: async () => {
+      if (!req) return
+      await api.post(`/membership-requests/${req.id}/cancel`)
+    },
+    onSuccess: async () => {
+      toast.info('Payment request cancelled.')
+      qc.invalidateQueries({ queryKey: ['access-status'] })
+      await refreshUser()
+    },
+    onError: (err) => toast.error(extractErrorMessage(err)),
+  })
 
-  const latest = access?.latest_request
-  const completedSteps = stepProgressFor(latest?.status)
-  const isRejected = latest?.status === 'REJECTED'
+  if (isLoading) return <LoadingScreen label="Checking your payment request status..." />
+
+  const currentStep = req ? stepIndexFor(req.status) : -1
 
   return (
-    <div className="max-w-4xl space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+    <div className="max-w-3xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-display font-bold text-white">Application Status</h1>
+          <h1 className="text-2xl font-display font-bold text-white">Payment &amp; Membership Status</h1>
           <p className="text-sm text-muted mt-0.5">
-            Track your membership request from review through payment verification and final activation.
+            Track your MD Fitness UPI QR payment request and activation status.
           </p>
         </div>
-        {access?.has_active_membership ? (
+        {data?.has_active_membership && (
           <Link to="/dashboard">
-            <Button size="sm">Open Member Dashboard →</Button>
+            <Button>Open Member Dashboard</Button>
           </Link>
-        ) : access?.can_submit_request ? (
-          <Link to="/plans">
-            <Button size="sm">Select Membership Plan</Button>
-          </Link>
-        ) : null}
+        )}
       </div>
 
-      {access?.has_active_membership && (
-        <Card className="p-5 border-emerald-500/30 bg-emerald-500/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {data?.has_active_membership && (
+        <Card className="p-5 border-emerald-500/30 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <CheckCircle2 className="h-6 w-6 text-emerald-400 shrink-0" />
             <div>
               <p className="text-sm font-semibold text-white">
-                Active Membership: {access.active_plan_name} ({access.active_membership_number})
+                Active Membership: {data.active_plan_name} ({data.active_membership_number})
               </p>
-              <p className="text-xs text-emerald-200">
-                Full Member Dashboard and Digital QR Card access are unlocked.
+              <p className="text-xs text-emerald-200/80">
+                Valid until {data.active_expiry ? formatDate(data.active_expiry) : '—'}
               </p>
             </div>
           </div>
           <Link to="/membership-card">
-            <Button size="sm" variant="secondary">View Member Card</Button>
+            <Button variant="secondary" size="sm">View Digital Card</Button>
           </Link>
         </Card>
       )}
 
-      {!latest ? (
-        <Card className="p-8">
-          <EmptyState
-            icon={<Clock className="h-6 w-6" />}
-            title="No membership request submitted yet"
-            description="Choose an active membership plan to submit your application for admin review."
-            action={
-              <Link to="/plans">
-                <Button>Explore Membership Plans</Button>
-              </Link>
-            }
-          />
+      {!req ? (
+        <Card className="p-8 text-center space-y-4">
+          <QrCode className="h-10 w-10 text-accent mx-auto" />
+          <h2 className="text-lg font-display font-semibold text-white">No Payment Request Yet</h2>
+          <p className="text-sm text-muted max-w-md mx-auto">
+            Choose a membership plan and submit a payment request. The MD Fitness owner will send their UPI QR code so you can pay directly and upload proof.
+          </p>
+          <Link to="/plans">
+            <Button size="lg">Browse Membership Plans</Button>
+          </Link>
         </Card>
       ) : (
-        <Card className="p-6 space-y-6">
-          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-line pb-5">
-            <div>
-              <p className="text-xs uppercase tracking-[0.18em] text-muted">Your Membership Request</p>
-              <h2 className="text-xl font-display font-bold text-white mt-1">
-                {latest.plan_name_snapshot}{' '}
-                <span className="text-sm font-mono text-accent font-semibold ml-1">{latest.request_number}</span>
-              </h2>
-              <p className="text-xs text-muted mt-1">Submitted {formatDateTime(latest.created_at)}</p>
-            </div>
-            <div className="text-right space-y-1.5">
-              <p className="text-2xl font-display font-bold text-accent tabular-nums">{formatINR(latest.final_amount)}</p>
-              <StatusBadge
-                status={latest.status}
-                label={
-                  latest.status === 'PENDING_ADMIN_REVIEW'
-                    ? 'Awaiting Admin Review'
-                    : latest.status === 'PAYMENT_LINK_SENT'
-                    ? 'Payment Pending'
-                    : latest.status === 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION'
-                    ? 'Payment Received — Awaiting Confirmation'
-                    : humanizeEnum(latest.status)
-                }
-              />
-            </div>
-          </div>
-
-          {isRejected && (
-            <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 flex items-start gap-3 text-sm text-red-200">
-              <XCircle className="h-5 w-5 text-red-400 shrink-0 mt-0.5" />
+        <>
+          <Card className="p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
-                <p className="font-semibold">Request Rejected</p>
-                <p className="text-xs mt-1">{latest.rejection_reason || 'Please contact the gym reception for details.'}</p>
+                <p className="text-xs font-mono text-muted">Request ID: {req.request_number}</p>
+                <h2 className="text-xl font-display font-bold text-white mt-1">{req.plan_name_snapshot}</h2>
+                <p className="text-sm text-muted">{req.duration_days_snapshot} days validity</p>
+              </div>
+              <div className="text-right">
+                <p className="text-xs text-muted">Payable Amount</p>
+                <p className="text-2xl font-display font-bold text-accent">{formatINR(req.final_amount)}</p>
               </div>
             </div>
-          )}
 
-          {latest.status === 'PAYMENT_LINK_SENT' && latest.active_payment_link && (
-            <div className="p-5 rounded-xl bg-sky-500/10 border border-sky-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold text-white">Your Razorpay Payment Link is Ready</p>
-                <p className="text-xs text-sky-200 mt-0.5">
-                  Complete payment of {formatINR(latest.active_payment_link.amount)}. Membership activates after admin confirmation.
-                </p>
-              </div>
-              <a href={latest.active_payment_link.payment_url} target="_blank" rel="noreferrer">
-                <Button>
-                  Pay Now <ExternalLink className="h-4 w-4" />
-                </Button>
-              </a>
-            </div>
-          )}
-
-          {latest.status === 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION' && (
-            <div className="p-4 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-start gap-3 text-xs text-purple-200">
-              <ShieldCheck className="h-5 w-5 text-purple-300 shrink-0 mt-0.5" />
-              <span>
-                Your verified payment has been received! An administrator will perform final confirmation shortly to
-                activate your membership and unlock the Member Dashboard.
-              </span>
-            </div>
-          )}
-
-          {/* 9-Step Progress Tracker */}
-          {!isRejected && latest.status !== 'CANCELLED' && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {STEPS.map((label, idx) => {
-                const stepNum = idx + 1
-                const done = stepNum <= completedSteps
-                const current = stepNum === completedSteps + 1 || (completedSteps === 9 && stepNum === 9)
-                return (
-                  <div
-                    key={label}
-                    className={`p-3 rounded-xl border text-xs flex items-center gap-2.5 ${
-                      done
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-white'
-                        : current
-                        ? 'bg-accent/10 border-accent/40 text-accent'
-                        : 'bg-obsidian border-line text-muted'
-                    }`}
-                  >
-                    <span
-                      className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0 ${
-                        done ? 'bg-emerald-500 text-obsidian' : current ? 'bg-accent text-obsidian' : 'bg-surface-2 text-muted'
+            {/* Visual Status Progress Tracker */}
+            {req.status !== 'REJECTED' && req.status !== 'CANCELLED' && (
+              <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-2">
+                {STEPS.map((s, idx) => {
+                  const done = idx <= currentStep
+                  return (
+                    <div
+                      key={s.key}
+                      className={`rounded-xl border p-3 text-xs transition-all ${
+                        done
+                          ? 'bg-accent/10 border-accent/40 text-white'
+                          : 'bg-obsidian/50 border-line text-muted'
                       }`}
                     >
-                      {done ? '✓' : stepNum}
-                    </span>
-                    <span className="font-medium leading-tight">{label}</span>
+                      <div className="flex items-center gap-1.5 font-semibold mb-1">
+                        {done ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-accent shrink-0" />
+                        ) : (
+                          <Clock className="h-3.5 w-3.5 opacity-50 shrink-0" />
+                        )}
+                        <span>Step {idx + 1}</span>
+                      </div>
+                      <p className="leading-snug">{s.label}</p>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {req.status === 'REQUESTED' && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 text-xs text-amber-200">
+                <strong>Awaiting Owner QR Code:</strong> Your request has been received. MD Fitness will share the official UPI QR code here shortly.
+              </div>
+            )}
+
+            {req.status === 'REJECTED' && (
+              <div className="rounded-xl bg-red-500/10 border border-red-500/30 p-4 space-y-3">
+                <div className="flex items-start gap-2 text-red-200 text-sm">
+                  <XCircle className="h-5 w-5 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">Payment Request Rejected</p>
+                    <p className="text-xs mt-1">{req.rejection_reason || 'Please contact MD Fitness for details.'}</p>
                   </div>
-                )
-              })}
-            </div>
-          )}
-
-          {(latest.status === 'PENDING_ADMIN_REVIEW' || latest.status === 'APPROVED') && (
-            <div className="pt-2 flex justify-end">
-              <Button
-                variant="danger"
-                size="sm"
-                loading={cancelMut.isPending}
-                onClick={() => cancelMut.mutate(latest.id)}
-              >
-                Cancel Request
-              </Button>
-            </div>
-          )}
-        </Card>
-      )}
-
-      {allRequests && allRequests.length > 1 && (
-        <Card className="p-5 space-y-3">
-          <h3 className="text-sm font-display font-semibold text-white">Application History</h3>
-          <div className="space-y-2">
-            {allRequests.map((r) => (
-              <div
-                key={r.id}
-                className="p-3 rounded-xl bg-obsidian border border-line flex flex-wrap items-center justify-between gap-2 text-xs"
-              >
-                <div>
-                  <span className="font-mono text-accent font-semibold">{r.request_number}</span>
-                  <span className="mx-2 text-muted">•</span>
-                  <span className="text-white">{r.plan_name_snapshot}</span>
                 </div>
-                <div className="flex items-center gap-3">
-                  <span className="text-muted">{formatDateTime(r.created_at)}</span>
-                  <span className="font-semibold">{formatINR(r.final_amount)}</span>
-                  <StatusBadge status={r.status} />
+                <Link to="/plans">
+                  <Button size="sm">Submit a New Request</Button>
+                </Link>
+              </div>
+            )}
+
+            {req.status === 'CANCELLED' && (
+              <div className="rounded-xl bg-white/5 border border-line p-4 flex items-center justify-between gap-3">
+                <p className="text-xs text-muted">This payment request was cancelled.</p>
+                <Link to="/plans"><Button size="sm">Choose a Plan</Button></Link>
+              </div>
+            )}
+
+            {/* QR Display & Payment Proof Upload */}
+            {(req.status === 'QR_SENT' || req.status === 'PAYMENT_SUBMITTED') && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
+                <div className="rounded-xl border border-line bg-obsidian/70 p-4 space-y-3 text-center">
+                  <div className="flex items-center justify-center gap-2 text-xs font-semibold text-accent uppercase tracking-wider">
+                    <QrCode className="h-4 w-4" /> Scan &amp; Pay via Any UPI App
+                  </div>
+                  {qrImageUrl ? (
+                    <img
+                      src={qrImageUrl}
+                      alt="MD Fitness UPI QR Code"
+                      className="max-h-60 mx-auto rounded-xl bg-white p-2 object-contain"
+                    />
+                  ) : (
+                    <p className="text-xs text-muted py-12">Loading UPI QR code...</p>
+                  )}
+                  {req.upi_payee_name && (
+                    <p className="text-xs text-white font-semibold">{req.upi_payee_name}</p>
+                  )}
+                  {req.upi_id && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(req.upi_id || '')
+                        toast.success('UPI ID copied!')
+                      }}
+                      className="inline-flex items-center gap-1.5 text-xs font-mono text-accent bg-surface border border-line rounded-lg px-3 py-1.5 hover:border-accent/50"
+                    >
+                      {req.upi_id} <Copy className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <p className="text-[11px] text-muted">
+                    {req.upi_instructions || 'Pay the exact amount shown above, then upload your screenshot or UTR reference.'}
+                  </p>
+                </div>
+
+                <form
+                  className="space-y-4"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    submitProofMut.mutate()
+                  }}
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-white uppercase tracking-wider">
+                    <Upload className="h-4 w-4 text-accent" /> Submit Payment Proof
+                  </div>
+                  <Input
+                    label="UPI Transaction / UTR Reference ID"
+                    placeholder="e.g. 436512345678"
+                    value={utrRef}
+                    onChange={(e) => setUtrRef(e.target.value)}
+                  />
+                  <div>
+                    <label className="block text-xs font-medium text-muted mb-1.5">
+                      Payment Screenshot (PNG, JPEG, WEBP — max 5 MB)
+                    </label>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => setScreenshotFile(e.target.files?.[0] || null)}
+                      className="block w-full text-xs text-muted file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-accent file:text-obsidian cursor-pointer"
+                    />
+                    {req.has_screenshot && (
+                      <p className="text-[11px] text-emerald-400 mt-1">Screenshot already uploaded. Upload again only to replace.</p>
+                    )}
+                  </div>
+                  <Textarea
+                    label="Optional Notes"
+                    rows={2}
+                    placeholder="Any payment note or payer name..."
+                    value={proofNotes}
+                    onChange={(e) => setProofNotes(e.target.value)}
+                  />
+                  <Button
+                    type="submit"
+                    className="w-full"
+                    loading={submitProofMut.isPending}
+                    disabled={!screenshotFile && utrRef.trim().length < 4 && !req.has_screenshot}
+                  >
+                    <Upload className="h-4 w-4" /> {req.status === 'PAYMENT_SUBMITTED' ? 'Update Payment Proof' : 'Submit Payment Proof'}
+                  </Button>
+                  <p className="text-[11px] text-muted">
+                    Uploading proof does not activate membership automatically. MD Fitness will verify the transaction in their bank/UPI account first.
+                  </p>
+                </form>
+              </div>
+            )}
+
+            {req.status === 'UNDER_REVIEW' && (
+              <div className="rounded-xl bg-indigo-500/10 border border-indigo-500/30 p-4 text-xs text-indigo-200 flex items-start gap-2.5">
+                <ShieldCheck className="h-5 w-5 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-white">Payment Under Owner Verification</p>
+                  <p className="mt-1">Reference: <span className="font-mono">{req.payment_reference || '—'}</span>. Your membership will unlock as soon as the owner approves the transaction.</p>
                 </div>
               </div>
-            ))}
-          </div>
-        </Card>
+            )}
+
+            {(req.status === 'REQUESTED' || req.status === 'QR_SENT') && (
+              <div className="flex justify-end pt-2 border-t border-line">
+                <Button variant="ghost" size="sm" loading={cancelMut.isPending} onClick={() => cancelMut.mutate()}>
+                  Cancel Request
+                </Button>
+              </div>
+            )}
+          </Card>
+        </>
       )}
     </div>
   )

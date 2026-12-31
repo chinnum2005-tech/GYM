@@ -1,72 +1,112 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   CheckCircle2,
-  ClipboardCheck,
-  ExternalLink,
-  Link2,
-  RefreshCw,
+  Clock,
+  Eye,
+  Image as ImageIcon,
+  QrCode,
   Search,
-  Send,
+  ShieldCheck,
   XCircle,
 } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
+import { usePublicSettings } from '../../lib/hooks'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
-import { formatDateTime, formatINR, humanizeEnum } from '../../lib/format'
-import {
-  Button,
-  Card,
-  EmptyState,
-  Input,
-  LoadingScreen,
-  Modal,
-  Select,
-  StatusBadge,
-  Textarea,
-} from '../../components/ui'
-import type { MembershipRequest, PaymentMethod } from '../../types'
+import { formatDate, formatINR } from '../../lib/format'
+import { Button, Card, EmptyState, Input, LoadingScreen, Modal, Textarea } from '../../components/ui'
+import type { MembershipRequest, MembershipRequestStatus } from '../../types'
 
-const STATUS_FILTERS = [
-  { key: 'ALL', label: 'All' },
-  { key: 'PENDING_ADMIN_REVIEW', label: 'Pending Review' },
-  { key: 'APPROVED', label: 'Approved' },
-  { key: 'PAYMENT_LINK_SENT', label: 'Link Sent' },
-  { key: 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION', label: 'Payment Received' },
-  { key: 'ACTIVATED', label: 'Activated' },
-  { key: 'REJECTED', label: 'Rejected' },
-]
+const STATUS_BADGE: Record<MembershipRequestStatus, string> = {
+  REQUESTED: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  QR_SENT: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+  PAYMENT_SUBMITTED: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
+  UNDER_REVIEW: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+  APPROVED: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+  REJECTED: 'bg-red-500/15 text-red-300 border-red-500/30',
+  CANCELLED: 'bg-white/10 text-muted border-white/15',
+}
+
+const STATUS_LABELS: Record<MembershipRequestStatus, string> = {
+  REQUESTED: 'Requested',
+  QR_SENT: 'QR Sent',
+  PAYMENT_SUBMITTED: 'Payment Submitted',
+  UNDER_REVIEW: 'Under Review',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+  CANCELLED: 'Cancelled',
+}
+
+const ScreenshotPreview: React.FC<{ requestId: string }> = ({ requestId }) => {
+  const [src, setSrc] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+
+  useEffect(() => {
+    let active = true
+    let url: string | null = null
+    api
+      .get(`/membership-requests/${requestId}/screenshot`, { responseType: 'blob' })
+      .then((resp) => {
+        if (!active) return
+        url = URL.createObjectURL(resp.data)
+        setSrc(url)
+      })
+      .catch(() => {
+        if (active) setErr('Unable to load payment screenshot.')
+      })
+    return () => {
+      active = false
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [requestId])
+
+  if (err) return <p className="text-xs text-red-300">{err}</p>
+  if (!src) return <p className="text-xs text-muted">Loading payment proof screenshot...</p>
+  return (
+    <a href={src} target="_blank" rel="noreferrer" className="block">
+      <img
+        src={src}
+        alt="Member Payment Proof"
+        className="max-h-80 w-full object-contain rounded-xl border border-line bg-obsidian p-2"
+      />
+      <span className="text-[11px] text-accent mt-1 inline-block">Click image to open full size</span>
+    </a>
+  )
+}
 
 export const AdminMembershipRequests: React.FC = () => {
   const { hasPermission } = useAuth()
+  const { data: gym } = usePublicSettings()
   const toast = useToast()
   const qc = useQueryClient()
 
-  const canApprove = hasPermission('approve_membership_requests')
-  const canSendLinks = hasPermission('send_payment_links')
-  const canConfirm = hasPermission('confirm_payments')
+  const canSendQr = hasPermission('send_payment_links')
+  const canApprove = hasPermission('confirm_payments')
+  const canReject = hasPermission('approve_membership_requests')
 
   const [statusFilter, setStatusFilter] = useState('ALL')
   const [search, setSearch] = useState('')
   const [selected, setSelected] = useState<MembershipRequest | null>(null)
-  const [rejectModal, setRejectModal] = useState<MembershipRequest | null>(null)
+
+  // Modal states
+  const [sendQrReq, setSendQrReq] = useState<MembershipRequest | null>(null)
+  const [approveReq, setApproveReq] = useState<MembershipRequest | null>(null)
+  const [rejectReq, setRejectReq] = useState<MembershipRequest | null>(null)
+
+  const [adminNotes, setAdminNotes] = useState('')
+  const [paymentRef, setPaymentRef] = useState('')
+  const [verifiedInBank, setVerifiedInBank] = useState(false)
   const [rejectReason, setRejectReason] = useState('')
 
-  const [linkModal, setLinkModal] = useState<MembershipRequest | null>(null)
-  const [linkExpiryHours, setLinkExpiryHours] = useState('72')
-  const [linkNotes, setLinkNotes] = useState('')
-
-  const [offlineModal, setOfflineModal] = useState<MembershipRequest | null>(null)
-  const [offlineMethod, setOfflineMethod] = useState<PaymentMethod>('UPI_AT_GYM')
-  const [offlineRef, setOfflineRef] = useState('')
-  const [offlineNotes, setOfflineNotes] = useState('')
-
-  const { data: requests, isLoading } = useQuery({
+  const { data: requests = [], isLoading } = useQuery({
     queryKey: ['admin-membership-requests', statusFilter, search],
     queryFn: async () =>
       (
         await api.get<MembershipRequest[]>('/admin/membership-requests', {
-          params: { status: statusFilter, search: search || undefined },
+          params: { status: statusFilter, search: search.trim() || undefined },
         })
       ).data,
   })
@@ -78,125 +118,119 @@ export const AdminMembershipRequests: React.FC = () => {
     qc.invalidateQueries({ queryKey: ['admin-payments'] })
   }
 
+  const sendQrMut = useMutation({
+    mutationFn: async () => {
+      if (!sendQrReq) return
+      await api.post(`/admin/membership-requests/${sendQrReq.id}/send-qr`, {
+        admin_notes: adminNotes.trim() || undefined,
+        send_email: true,
+      })
+    },
+    onSuccess: () => {
+      toast.success('UPI QR code shared with the member.')
+      setSendQrReq(null)
+      setAdminNotes('')
+      refreshAll()
+    },
+    onError: (err) => toast.error(extractErrorMessage(err)),
+  })
+
+  const underReviewMut = useMutation({
+    mutationFn: async (reqId: string) => {
+      await api.post(`/admin/membership-requests/${reqId}/under-review`, {})
+    },
+    onSuccess: () => {
+      toast.success('Marked as Under Review.')
+      refreshAll()
+    },
+    onError: (err) => toast.error(extractErrorMessage(err)),
+  })
+
   const approveMut = useMutation({
-    mutationFn: async (id: string) => (await api.post<MembershipRequest>(`/admin/membership-requests/${id}/approve`)).data,
-    onSuccess: (updated) => {
-      toast.success(`Request ${updated.request_number} approved!`)
-      setSelected(updated)
+    mutationFn: async () => {
+      if (!approveReq) return
+      await api.post(`/admin/membership-requests/${approveReq.id}/approve`, {
+        payment_reference: paymentRef.trim(),
+        payment_method: 'UPI_QR',
+        admin_notes: adminNotes.trim() || undefined,
+        verified_in_bank: verifiedInBank,
+      })
+    },
+    onSuccess: () => {
+      toast.success('Payment approved and membership ACTIVATED!')
+      setApproveReq(null)
+      setSelected(null)
+      setPaymentRef('')
+      setAdminNotes('')
+      setVerifiedInBank(false)
       refreshAll()
     },
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
 
   const rejectMut = useMutation({
-    mutationFn: async () =>
-      (await api.post<MembershipRequest>(`/admin/membership-requests/${rejectModal!.id}/reject`, { reason: rejectReason })).data,
-    onSuccess: (updated) => {
-      toast.info(`Request ${updated.request_number} rejected.`)
-      setRejectModal(null)
-      setRejectReason('')
-      setSelected(updated)
-      refreshAll()
+    mutationFn: async () => {
+      if (!rejectReq) return
+      await api.post(`/admin/membership-requests/${rejectReq.id}/reject`, {
+        reason: rejectReason.trim(),
+      })
     },
-    onError: (err) => toast.error(extractErrorMessage(err)),
-  })
-
-  const generateLinkMut = useMutation({
-    mutationFn: async () =>
-      (
-        await api.post(`/admin/membership-requests/${linkModal!.id}/payment-link`, {
-          expires_hours: Number(linkExpiryHours) || 72,
-          notes: linkNotes || undefined,
-          send_email: true,
-        })
-      ).data,
-    onSuccess: async () => {
-      toast.success('Razorpay Payment Link generated & sent to customer!')
-      const id = linkModal!.id
-      setLinkModal(null)
-      setLinkNotes('')
-      const { data } = await api.get<MembershipRequest>(`/admin/membership-requests/${id}`)
-      setSelected(data)
-      refreshAll()
-    },
-    onError: (err) => toast.error(extractErrorMessage(err)),
-  })
-
-  const resendLinkMut = useMutation({
-    mutationFn: async (linkId: string) => (await api.post(`/admin/payment-links/${linkId}/resend`)).data,
     onSuccess: () => {
-      toast.success('Payment link resent to customer email.')
+      toast.success('Payment request rejected.')
+      setRejectReq(null)
+      setSelected(null)
+      setRejectReason('')
       refreshAll()
     },
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
 
-  const cancelLinkMut = useMutation({
-    mutationFn: async (linkId: string) => (await api.post(`/admin/payment-links/${linkId}/cancel`)).data,
-    onSuccess: async () => {
-      toast.info('Payment link cancelled.')
-      if (selected) {
-        const { data } = await api.get<MembershipRequest>(`/admin/membership-requests/${selected.id}`)
-        setSelected(data)
-      }
-      refreshAll()
-    },
-    onError: (err) => toast.error(extractErrorMessage(err)),
-  })
-
-  const recordOfflineMut = useMutation({
-    mutationFn: async () =>
-      (
-        await api.post<MembershipRequest>(`/admin/membership-requests/${offlineModal!.id}/record-offline-payment`, {
-          payment_method: offlineMethod,
-          offline_reference: offlineRef,
-          internal_notes: offlineNotes || undefined,
-        })
-      ).data,
-    onSuccess: (updated) => {
-      toast.success('Offline payment recorded. Click Confirm Payment to activate membership.')
-      setOfflineModal(null)
-      setOfflineRef('')
-      setOfflineNotes('')
-      setSelected(updated)
-      refreshAll()
-    },
-    onError: (err) => toast.error(extractErrorMessage(err)),
-  })
-
-  const confirmActivateMut = useMutation({
-    mutationFn: async ({ reqId, paymentId }: { reqId: string; paymentId?: string }) =>
-      (
-        await api.post<MembershipRequest>(`/admin/membership-requests/${reqId}/confirm-payment`, {
-          payment_id: paymentId,
-        })
-      ).data,
-    onSuccess: (updated) => {
-      toast.success(`Payment confirmed! Membership ${updated.activated_membership_number || ''} is now ACTIVE.`)
-      setSelected(updated)
-      refreshAll()
-    },
-    onError: (err) => toast.error(extractErrorMessage(err)),
-  })
+  const filters: Array<{ key: string; label: string }> = [
+    { key: 'ALL', label: 'All' },
+    { key: 'REQUESTED', label: 'Requested' },
+    { key: 'QR_SENT', label: 'QR Sent' },
+    { key: 'PAYMENT_SUBMITTED', label: 'Proof Submitted' },
+    { key: 'UNDER_REVIEW', label: 'Under Review' },
+    { key: 'APPROVED', label: 'Approved' },
+    { key: 'REJECTED', label: 'Rejected' },
+    { key: 'CANCELLED', label: 'Cancelled' },
+  ]
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-display font-bold text-white">Membership Requests</h1>
+        <h1 className="text-2xl font-display font-bold text-white">UPI QR Payment Requests</h1>
         <p className="text-sm text-muted mt-0.5">
-          Review applications, issue Razorpay payment links, verify payments, and explicitly activate memberships.
+          Share your UPI QR code, verify uploaded screenshots &amp; UTR references in your bank/UPI app, then approve to activate membership.
         </p>
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        {STATUS_FILTERS.map((f) => (
+      {gym && !gym.upi_qr_configured && (
+        <Card className="p-4 border-amber-500/35 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-300">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold text-fg">Owner UPI QR code not uploaded yet</p>
+              <p className="mt-0.5">Upload your UPI QR image before sending it to members.</p>
+            </div>
+          </div>
+          <Link to="/admin/settings">
+            <Button variant="primary" size="sm">
+              <QrCode className="h-3.5 w-3.5" /> Upload QR in Gym Settings
+            </Button>
+          </Link>
+        </Card>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        {filters.map((f) => (
           <button
             key={f.key}
             onClick={() => setStatusFilter(f.key)}
-            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-all duration-200 hover:-translate-y-0.5 active:scale-95 ${
               statusFilter === f.key
-                ? 'bg-accent text-obsidian border-accent'
-                : 'bg-surface text-muted border-line hover:text-white'
+                ? 'btn-primary-themed border-transparent'
+                : 'bg-surface text-muted border-line hover:text-fg hover:border-accent/40'
             }`}
           >
             {f.label}
@@ -204,361 +238,296 @@ export const AdminMembershipRequests: React.FC = () => {
         ))}
       </div>
 
-      <Card className="p-4">
-        <div className="relative max-w-md">
-          <Search className="h-4 w-4 text-muted absolute left-3.5 top-3" />
-          <input
-            className="w-full rounded-xl bg-obsidian border border-line pl-10 pr-4 py-2 text-sm text-white placeholder:text-muted/60 focus:outline-none focus:border-accent/70"
-            placeholder="Search request ID, email, phone, or plan..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-        </div>
-      </Card>
+      <div className="max-w-md relative">
+        <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+        <input
+          type="text"
+          placeholder="Search by request #, email, phone, plan, or UTR..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="w-full rounded-xl bg-surface border border-line pl-10 pr-4 py-2.5 text-sm text-white placeholder:text-muted/60 focus:border-accent focus:outline-none"
+        />
+      </div>
 
-      <Card className="overflow-hidden">
-        {isLoading ? (
-          <LoadingScreen />
-        ) : !requests?.length ? (
-          <EmptyState
-            icon={<ClipboardCheck className="h-5 w-5" />}
-            title="No membership requests found"
-            description="Customer membership applications submitted from the website will appear here in real time."
-          />
-        ) : (
+      {isLoading ? (
+        <LoadingScreen />
+      ) : requests.length === 0 ? (
+        <EmptyState
+          title="No payment requests found"
+          description="Incoming member plan requests will appear here in real time."
+        />
+      ) : (
+        <Card className="overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead className="bg-obsidian/60 text-muted text-xs uppercase tracking-wider">
+              <thead className="bg-obsidian/60 text-muted text-xs uppercase tracking-wider border-b border-line">
                 <tr>
-                  <th className="text-left px-4 py-3">Request ID</th>
-                  <th className="text-left px-4 py-3">Customer</th>
-                  <th className="text-left px-4 py-3">Plan</th>
-                  <th className="text-right px-4 py-3">Amount</th>
+                  <th className="text-left px-4 py-3">Request</th>
+                  <th className="text-left px-4 py-3">Member</th>
+                  <th className="text-left px-4 py-3">Plan &amp; Amount</th>
+                  <th className="text-left px-4 py-3">Proof / UTR</th>
                   <th className="text-left px-4 py-3">Status</th>
-                  <th className="text-left px-4 py-3">Submitted</th>
-                  <th className="text-right px-4 py-3">Action</th>
+                  <th className="text-right px-4 py-3">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
                 {requests.map((r) => (
                   <tr key={r.id} className="hover:bg-white/[0.02]">
-                    <td className="px-4 py-3 font-mono text-xs text-accent font-semibold">{r.request_number}</td>
-                    <td className="px-4 py-3">
-                      <div className="text-white font-medium">{r.customer_name}</div>
-                      <div className="text-xs text-muted">{r.customer_email} • {r.customer_phone}</div>
+                    <td className="px-4 py-3.5">
+                      <p className="font-mono text-xs text-white font-semibold">{r.request_number}</p>
+                      <p className="text-[11px] text-muted">{formatDate(r.created_at)}</p>
                     </td>
-                    <td className="px-4 py-3 text-xs text-white/90">
-                      {r.plan_name_snapshot} ({r.duration_days_snapshot}d)
+                    <td className="px-4 py-3.5">
+                      <p className="font-medium text-white">{r.customer_name}</p>
+                      <p className="text-xs text-muted">{r.customer_phone} • {r.customer_email}</p>
                     </td>
-                    <td className="px-4 py-3 text-right font-semibold tabular-nums">{formatINR(r.final_amount)}</td>
-                    <td className="px-4 py-3">
-                      <StatusBadge
-                        status={r.status}
-                        label={
-                          r.status === 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION'
-                            ? 'Payment Received'
-                            : humanizeEnum(r.status)
-                        }
-                      />
+                    <td className="px-4 py-3.5">
+                      <p className="text-white font-medium">{r.plan_name_snapshot}</p>
+                      <p className="text-xs text-accent font-semibold">{formatINR(r.final_amount)}</p>
                     </td>
-                    <td className="px-4 py-3 text-xs text-muted whitespace-nowrap">{formatDateTime(r.created_at)}</td>
-                    <td className="px-4 py-3 text-right">
-                      <Button variant="secondary" size="sm" onClick={() => setSelected(r)}>
-                        Review
-                      </Button>
+                    <td className="px-4 py-3.5 text-xs">
+                      {r.payment_reference ? (
+                        <p className="font-mono text-white">{r.payment_reference}</p>
+                      ) : (
+                        <p className="text-muted">No UTR yet</p>
+                      )}
+                      {r.has_screenshot && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-purple-300 mt-0.5">
+                          <ImageIcon className="h-3 w-3" /> Screenshot attached
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <span className={`inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold border ${STATUS_BADGE[r.status]}`}>
+                        {STATUS_LABELS[r.status]}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <div className="flex items-center justify-end gap-2">
+                        <Button variant="ghost" size="sm" onClick={() => setSelected(r)}>
+                          <Eye className="h-3.5 w-3.5" /> View
+                        </Button>
+                        {canSendQr && (r.status === 'REQUESTED' || r.status === 'QR_SENT') && (
+                          <Button
+                            size="sm"
+                            onClick={() => {
+                              setSendQrReq(r)
+                              setAdminNotes(r.admin_notes || '')
+                            }}
+                          >
+                            <QrCode className="h-3.5 w-3.5" /> {r.status === 'QR_SENT' ? 'Resend QR' : 'Send QR'}
+                          </Button>
+                        )}
+                        {canApprove && r.status === 'PAYMENT_SUBMITTED' && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => underReviewMut.mutate(r.id)}
+                          >
+                            <Clock className="h-3.5 w-3.5" /> Review
+                          </Button>
+                        )}
+                        {canApprove && (r.status === 'PAYMENT_SUBMITTED' || r.status === 'UNDER_REVIEW') && (
+                          <Button
+                            size="sm"
+                            onClick={() => {
+                              setApproveReq(r)
+                              setPaymentRef(r.payment_reference || '')
+                              setAdminNotes(r.admin_notes || '')
+                              setVerifiedInBank(false)
+                            }}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                          </Button>
+                        )}
+                        {canReject && r.status !== 'APPROVED' && r.status !== 'CANCELLED' && (
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            onClick={() => {
+                              setRejectReq(r)
+                              setRejectReason('')
+                            }}
+                          >
+                            <XCircle className="h-3.5 w-3.5" /> Reject
+                          </Button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-        )}
-      </Card>
+        </Card>
+      )}
 
-      {/* Request Detail & Action Modal */}
+      {/* Detail & Screenshot Review Modal */}
       <Modal
         open={!!selected}
         onClose={() => setSelected(null)}
         title={selected ? `Request ${selected.request_number}` : ''}
-        subtitle={selected ? `${selected.customer_name} • ${selected.customer_email}` : ''}
-        maxWidth="max-w-2xl"
       >
         {selected && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <StatusBadge
-                status={selected.status}
-                label={
-                  selected.status === 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION'
-                    ? 'Payment Received — Awaiting Confirmation'
-                    : humanizeEnum(selected.status)
-                }
-              />
-              {selected.activated_membership_number && (
-                <span className="text-xs font-mono text-emerald-400">
-                  Member No: {selected.activated_membership_number}
-                </span>
-              )}
+          <div className="space-y-4 text-sm">
+            <div className="grid grid-cols-2 gap-3 rounded-xl bg-obsidian/70 border border-line p-4 text-xs">
+              <div><span className="text-muted">Member:</span> <p className="text-white font-semibold">{selected.customer_name}</p></div>
+              <div><span className="text-muted">Phone:</span> <p className="text-white">{selected.customer_phone}</p></div>
+              <div><span className="text-muted">Email:</span> <p className="text-white break-all">{selected.customer_email}</p></div>
+              <div><span className="text-muted">Plan:</span> <p className="text-white font-semibold">{selected.plan_name_snapshot} ({selected.duration_days_snapshot}d)</p></div>
+              <div><span className="text-muted">Payable Amount:</span> <p className="text-accent font-bold">{formatINR(selected.final_amount)}</p></div>
+              <div><span className="text-muted">Status:</span> <p className="text-white font-semibold">{STATUS_LABELS[selected.status]}</p></div>
+              <div><span className="text-muted">UTR / Reference:</span> <p className="font-mono text-white">{selected.payment_reference || '—'}</p></div>
+              <div><span className="text-muted">Membership #:</span> <p className="font-mono text-emerald-400">{selected.activated_membership_number || 'Not activated'}</p></div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="p-3 rounded-xl bg-obsidian border border-line">
-                <p className="text-muted">Plan</p>
-                <p className="font-semibold text-white mt-0.5">{selected.plan_name_snapshot}</p>
+            {selected.proof_notes && (
+              <div className="text-xs rounded-xl bg-surface border border-line p-3">
+                <p className="text-muted font-semibold mb-1">Member Note:</p>
+                <p className="text-white">{selected.proof_notes}</p>
               </div>
-              <div className="p-3 rounded-xl bg-obsidian border border-line">
-                <p className="text-muted">Original</p>
-                <p className="font-semibold text-white mt-0.5">{formatINR(selected.plan_price_snapshot)}</p>
+            )}
+
+            {selected.has_screenshot && (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-white">Uploaded Payment Screenshot</p>
+                <ScreenshotPreview requestId={selected.id} />
               </div>
-              <div className="p-3 rounded-xl bg-obsidian border border-line">
-                <p className="text-muted">Discount</p>
-                <p className="font-semibold text-emerald-400 mt-0.5">-{formatINR(selected.discount_snapshot)}</p>
-              </div>
-              <div className="p-3 rounded-xl bg-obsidian border border-line">
-                <p className="text-muted">Approved Total</p>
-                <p className="font-bold text-accent text-sm mt-0.5">{formatINR(selected.final_amount)}</p>
-              </div>
-            </div>
+            )}
 
             {selected.rejection_reason && (
-              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-300">
+              <div className="text-xs rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-red-200">
                 <strong>Rejection Reason:</strong> {selected.rejection_reason}
               </div>
             )}
 
-            {/* Action Buttons strictly matching permissions & status */}
-            <div className="flex flex-wrap gap-2">
-              {canApprove && selected.status === 'PENDING_ADMIN_REVIEW' && (
-                <>
-                  <Button loading={approveMut.isPending} onClick={() => approveMut.mutate(selected.id)}>
-                    <CheckCircle2 className="h-4 w-4" /> Approve Request
-                  </Button>
-                  <Button
-                    variant="danger"
-                    onClick={() => {
-                      setRejectModal(selected)
-                      setRejectReason('')
-                    }}
-                  >
-                    <XCircle className="h-4 w-4" /> Reject
-                  </Button>
-                </>
+            <div className="flex justify-end gap-2 pt-2">
+              {canApprove && (selected.status === 'PAYMENT_SUBMITTED' || selected.status === 'UNDER_REVIEW') && (
+                <Button
+                  onClick={() => {
+                    setApproveReq(selected)
+                    setPaymentRef(selected.payment_reference || '')
+                    setAdminNotes(selected.admin_notes || '')
+                    setVerifiedInBank(false)
+                  }}
+                >
+                  <ShieldCheck className="h-4 w-4" /> Verify &amp; Approve Payment
+                </Button>
               )}
-
-              {canSendLinks &&
-                (selected.status === 'APPROVED' || selected.status === 'PAYMENT_LINK_SENT') &&
-                !selected.active_payment_link && (
-                  <Button
-                    onClick={() => {
-                      setLinkModal(selected)
-                      setLinkExpiryHours('72')
-                      setLinkNotes('')
-                    }}
-                  >
-                    <Link2 className="h-4 w-4" /> Generate Payment Link
-                  </Button>
-                )}
-
-              {canConfirm &&
-                (selected.status === 'APPROVED' || selected.status === 'PAYMENT_LINK_SENT') && (
-                  <Button
-                    variant="secondary"
-                    onClick={() => {
-                      setOfflineModal(selected)
-                      setOfflineRef('')
-                      setOfflineNotes('')
-                    }}
-                  >
-                    Record Offline Payment
-                  </Button>
-                )}
-
-              {canConfirm &&
-                selected.status === 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION' && (
-                  <Button
-                    loading={confirmActivateMut.isPending}
-                    onClick={() =>
-                      confirmActivateMut.mutate({
-                        reqId: selected.id,
-                        paymentId: selected.payments[0]?.id,
-                      })
-                    }
-                  >
-                    <CheckCircle2 className="h-4 w-4" /> Confirm Payment & Activate Membership
-                  </Button>
-                )}
+              <Button variant="secondary" onClick={() => setSelected(null)}>Close</Button>
             </div>
-
-            {/* Payment Links History */}
-            {selected.payment_links.length > 0 && (
-              <div className="space-y-2">
-                <h4 className="text-xs uppercase tracking-wider text-muted font-semibold">Payment Links</h4>
-                {selected.payment_links.map((pl) => (
-                  <div
-                    key={pl.id}
-                    className="p-3.5 rounded-xl bg-obsidian border border-line flex flex-wrap items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <StatusBadge status={pl.status} />
-                        <span className="font-semibold text-white">{formatINR(pl.amount)}</span>
-                        {pl.gateway_link_id && <span className="font-mono text-muted">{pl.gateway_link_id}</span>}
-                      </div>
-                      <a
-                        href={pl.payment_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-accent hover:underline flex items-center gap-1 truncate max-w-xs"
-                      >
-                        <ExternalLink className="h-3 w-3 shrink-0" /> {pl.payment_url}
-                      </a>
-                    </div>
-                    {canSendLinks && (pl.status === 'CREATED' || pl.status === 'SENT') && (
-                      <div className="flex gap-1.5">
-                        <Button size="sm" variant="secondary" onClick={() => resendLinkMut.mutate(pl.id)}>
-                          <Send className="h-3 w-3" /> Resend
-                        </Button>
-                        <Button size="sm" variant="danger" onClick={() => cancelLinkMut.mutate(pl.id)}>
-                          Cancel
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Payments History */}
-            {selected.payments.length > 0 && (
-              <div className="space-y-2">
-                <h4 className="text-xs uppercase tracking-wider text-muted font-semibold">Payments</h4>
-                {selected.payments.map((p) => (
-                  <div key={p.id} className="p-3.5 rounded-xl bg-obsidian border border-line text-xs space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-white font-semibold">{p.receipt_number}</span>
-                      <StatusBadge status={p.confirmation_status} label={humanizeEnum(p.confirmation_status)} />
-                    </div>
-                    <div className="flex flex-wrap gap-x-4 text-muted">
-                      <span>Amount: <strong className="text-white">{formatINR(p.amount)}</strong></span>
-                      <span>Method: {humanizeEnum(p.payment_method)}</span>
-                      <span>Ref: <strong className="font-mono text-white/90">{p.gateway_payment_id || p.offline_reference || '—'}</strong></span>
-                    </div>
-                    {p.verified_at && (
-                      <p className="text-emerald-400">Verified at {formatDateTime(p.verified_at)}</p>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         )}
       </Modal>
 
-      {/* Reject Modal */}
-      <Modal open={!!rejectModal} onClose={() => setRejectModal(null)} title="Reject Membership Request">
-        <form
-          className="space-y-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            rejectMut.mutate()
-          }}
-        >
-          <Textarea
-            label="Reason for rejection (visible to customer)"
-            rows={3}
-            value={rejectReason}
-            onChange={(e) => setRejectReason(e.target.value)}
-            required
-          />
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" type="button" onClick={() => setRejectModal(null)}>Cancel</Button>
-            <Button variant="danger" type="submit" loading={rejectMut.isPending}>Reject Request</Button>
+      {/* Send QR Modal */}
+      <Modal
+        open={!!sendQrReq}
+        onClose={() => setSendQrReq(null)}
+        title="Send Owner UPI QR Code"
+      >
+        {sendQrReq && (
+          <div className="space-y-4">
+            <p className="text-xs text-muted">
+              This will share your uploaded UPI QR code with <strong className="text-white">{sendQrReq.customer_name}</strong> for{' '}
+              <strong className="text-accent">{formatINR(sendQrReq.final_amount)}</strong> ({sendQrReq.plan_name_snapshot}).
+            </p>
+            <Textarea
+              label="Optional Note / Instructions"
+              rows={2}
+              value={adminNotes}
+              onChange={(e) => setAdminNotes(e.target.value)}
+              placeholder="Please include your name in the UPI remark."
+            />
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setSendQrReq(null)}>Cancel</Button>
+              <Button loading={sendQrMut.isPending} onClick={() => sendQrMut.mutate()}>
+                <QrCode className="h-4 w-4" /> Send UPI QR Code
+              </Button>
+            </div>
           </div>
-        </form>
+        )}
       </Modal>
 
-      {/* Generate Payment Link Modal */}
+      {/* Approve Payment Modal */}
       <Modal
-        open={!!linkModal}
-        onClose={() => setLinkModal(null)}
-        title="Generate Razorpay Payment Link"
-        subtitle={linkModal ? `Request ${linkModal.request_number} • ${formatINR(linkModal.final_amount)}` : ''}
+        open={!!approveReq}
+        onClose={() => setApproveReq(null)}
+        title="Approve Payment & Activate Membership"
       >
-        <form
-          className="space-y-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            generateLinkMut.mutate()
-          }}
-        >
-          <p className="text-xs text-muted bg-sky-500/10 border border-sky-500/25 rounded-xl p-3">
-            Creates a unique Razorpay Payment Link and emails it to the customer. After payment is verified by Razorpay
-            webhook, membership remains locked until an authorized admin confirms it.
-          </p>
-          <Input
-            label="Expiry Window (Hours)"
-            type="number"
-            min={1}
-            max={720}
-            value={linkExpiryHours}
-            onChange={(e) => setLinkExpiryHours(e.target.value)}
-            required
-          />
-          <Textarea
-            label="Internal Note (Optional)"
-            rows={2}
-            value={linkNotes}
-            onChange={(e) => setLinkNotes(e.target.value)}
-          />
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" type="button" onClick={() => setLinkModal(null)}>Cancel</Button>
-            <Button type="submit" loading={generateLinkMut.isPending}>
-              <RefreshCw className="h-4 w-4" /> Generate & Send Link
-            </Button>
+        {approveReq && (
+          <div className="space-y-4">
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 text-xs text-amber-200">
+              Never approve based on a screenshot alone. Check your actual bank/UPI statement for{' '}
+              <strong>{formatINR(approveReq.final_amount)}</strong> before approving.
+            </div>
+            <Input
+              label="Verified UPI Transaction / UTR Reference"
+              placeholder="e.g. 436512345678"
+              value={paymentRef}
+              onChange={(e) => setPaymentRef(e.target.value)}
+              required
+            />
+            <Textarea
+              label="Internal Verification Notes (optional)"
+              rows={2}
+              value={adminNotes}
+              onChange={(e) => setAdminNotes(e.target.value)}
+            />
+            <label className="flex items-start gap-2.5 text-xs text-white cursor-pointer">
+              <input
+                type="checkbox"
+                checked={verifiedInBank}
+                onChange={(e) => setVerifiedInBank(e.target.checked)}
+                className="accent-accent mt-0.5"
+              />
+              <span>
+                I confirm that I have verified receipt of <strong>{formatINR(approveReq.final_amount)}</strong> in the owner&apos;s bank/UPI transaction records.
+              </span>
+            </label>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setApproveReq(null)}>Cancel</Button>
+              <Button
+                loading={approveMut.isPending}
+                disabled={!verifiedInBank || paymentRef.trim().length < 2}
+                onClick={() => approveMut.mutate()}
+              >
+                <CheckCircle2 className="h-4 w-4" /> Approve &amp; Activate
+              </Button>
+            </div>
           </div>
-        </form>
+        )}
       </Modal>
 
-      {/* Record Offline Payment Modal */}
+      {/* Reject Request Modal */}
       <Modal
-        open={!!offlineModal}
-        onClose={() => setOfflineModal(null)}
-        title="Record Verified Offline Payment"
-        subtitle={offlineModal ? `${offlineModal.request_number} • ${formatINR(offlineModal.final_amount)}` : ''}
+        open={!!rejectReq}
+        onClose={() => setRejectReq(null)}
+        title="Reject Payment Request"
       >
-        <form
-          className="space-y-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            recordOfflineMut.mutate()
-          }}
-        >
-          <Select
-            label="Payment Method"
-            value={offlineMethod}
-            onChange={(e) => setOfflineMethod(e.target.value as PaymentMethod)}
-          >
-            <option value="UPI_AT_GYM">UPI at Gym</option>
-            <option value="CASH_AT_GYM">Cash at Gym</option>
-          </Select>
-          <Input
-            label="Transaction Reference / Cash Receipt #"
-            placeholder="UPI UTR or receipt number"
-            value={offlineRef}
-            onChange={(e) => setOfflineRef(e.target.value)}
-            required
-          />
-          <Textarea
-            label="Internal Notes (Optional)"
-            rows={2}
-            value={offlineNotes}
-            onChange={(e) => setOfflineNotes(e.target.value)}
-          />
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" type="button" onClick={() => setOfflineModal(null)}>Cancel</Button>
-            <Button type="submit" loading={recordOfflineMut.isPending}>Record Payment</Button>
+        {rejectReq && (
+          <div className="space-y-4">
+            <Textarea
+              label="Rejection Reason (shown to member)"
+              rows={3}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="e.g. Transaction reference not found in bank statement."
+              required
+            />
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setRejectReq(null)}>Cancel</Button>
+              <Button
+                variant="danger"
+                loading={rejectMut.isPending}
+                disabled={rejectReason.trim().length < 3}
+                onClick={() => rejectMut.mutate()}
+              >
+                <XCircle className="h-4 w-4" /> Reject Request
+              </Button>
+            </div>
           </div>
-        </form>
+        )}
       </Modal>
     </div>
   )

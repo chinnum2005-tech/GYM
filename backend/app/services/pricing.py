@@ -29,13 +29,13 @@ def get_or_create_settings(db: Session) -> GymSettings:
     gs = db.scalar(select(GymSettings))
     if gs is None:
         gs = GymSettings(
-            gym_name="Apex Iron Gym",
-            tagline="Forge Strength. Own Every Rep.",
+            gym_name="MD Fitness",
+            tagline="Train Hard. Live Strong.",
             about_text="A modern single-location performance gym equipped with competition strength hardware, precision cardio, and recovery zones.",
             address="123 Performance Boulevard, Indiranagar",
             city="Bengaluru",
             phone="+91 98765 43210",
-            email="hello@apexiron.gym",
+            email="hello@mdfitness.gym",
             operating_hours={
                 "Monday - Friday": "05:30 AM – 10:30 PM",
                 "Saturday": "06:00 AM – 09:30 PM",

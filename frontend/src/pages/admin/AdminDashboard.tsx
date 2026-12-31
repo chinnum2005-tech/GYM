@@ -30,7 +30,8 @@ import {
 import { Link } from 'react-router-dom'
 import { api } from '../../lib/api'
 import { formatDateTime, formatINR, humanizeEnum } from '../../lib/format'
-import { Card, LoadingScreen, StatusBadge } from '../../components/ui'
+import { useTheme } from '../../context/ThemeContext'
+import { Button, Card, LoadingScreen, StatusBadge } from '../../components/ui'
 import type { Payment } from '../../types'
 
 interface DashboardData {
@@ -60,16 +61,49 @@ interface DashboardData {
   recent_payments: Payment[]
 }
 
-const PIE_COLORS = ['#C6FF3D', '#EF4444', '#F59E0B', '#6B7280']
-const TOOLTIP_STYLE = {
-  backgroundColor: '#191B20',
-  border: '1px solid #2A2E37',
-  borderRadius: '12px',
-  color: '#FFFFFF',
-  fontSize: '12px',
+const THEME_CHART_PALETTE = {
+  dark: {
+    accent: '#C6FF3D',
+    grid: '#2A2E37',
+    axis: '#9CA3B2',
+    tooltipBg: '#13151B',
+    tooltipBorder: '#2C303C',
+    tooltipText: '#F5F7FA',
+    pie: ['#C6FF3D', '#EF4444', '#F59E0B', '#6B7280'],
+  },
+  light: {
+    accent: '#4338CA',
+    grid: '#E2E6EF',
+    axis: '#5B6474',
+    tooltipBg: '#FFFFFF',
+    tooltipBorder: '#E2E6EF',
+    tooltipText: '#111827',
+    pie: ['#4338CA', '#EF4444', '#F59E0B', '#94A3B8'],
+  },
+  aurora: {
+    accent: '#8B5CF6',
+    grid: '#E4D6F2',
+    axis: '#6D5E80',
+    tooltipBg: '#FFFFFF',
+    tooltipBorder: '#E4D6F2',
+    tooltipText: '#2B1F3A',
+    pie: ['#8B5CF6', '#EC4899', '#FB923C', '#94A3B8'],
+  },
 }
 
 export const AdminDashboard: React.FC = () => {
+  const { resolvedTheme } = useTheme()
+  const pal = THEME_CHART_PALETTE[resolvedTheme]
+  const PIE_COLORS = pal.pie
+  const TOOLTIP_STYLE = {
+    backgroundColor: pal.tooltipBg,
+    border: `1px solid ${pal.tooltipBorder}`,
+    borderRadius: '14px',
+    color: pal.tooltipText,
+    fontSize: '12px',
+    boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
+  }
+
   const { data, isLoading } = useQuery({
     queryKey: ['admin-dashboard'],
     queryFn: async () => (await api.get<DashboardData>('/admin/dashboard')).data,
@@ -97,23 +131,22 @@ export const AdminDashboard: React.FC = () => {
           <p className="text-sm text-muted mt-0.5">Live metrics calculated directly from the database.</p>
         </div>
         {((s.new_membership_requests ?? 0) > 0 || (s.payments_awaiting_confirmation ?? 0) > 0) && (
-          <Link
-            to="/admin/membership-requests"
-            className="text-xs font-semibold text-purple-200 bg-purple-500/15 border border-purple-500/30 rounded-xl px-3.5 py-2 hover:bg-purple-500/25 transition-colors"
-          >
-            {s.new_membership_requests ?? 0} request(s) to review • {s.payments_awaiting_confirmation ?? 0} payment(s) to confirm →
+          <Link to="/admin/membership-requests">
+            <Button variant="soft" size="sm">
+              {s.new_membership_requests ?? 0} request(s) to review • {s.payments_awaiting_confirmation ?? 0} payment(s) to confirm →
+            </Button>
           </Link>
         )}
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {kpis.map((k) => (
-          <Card key={k.label} className="p-5 flex items-start justify-between gap-3">
+          <Card key={k.label} hoverable className="p-5 flex items-start justify-between gap-3">
             <div>
-              <p className="text-xs font-medium text-muted">{k.label}</p>
-              <p className={`text-2xl font-display font-bold tabular-nums mt-1.5 ${k.accent}`}>{k.value}</p>
+              <p className="text-xs font-semibold text-muted">{k.label}</p>
+              <p className={`text-2xl font-display font-extrabold tabular-nums mt-1.5 ${k.accent}`}>{k.value}</p>
             </div>
-            <div className="h-10 w-10 rounded-xl bg-surface-2 border border-line flex items-center justify-center text-accent shrink-0">
+            <div className="h-10 w-10 rounded-xl btn-soft-themed flex items-center justify-center shrink-0">
               <k.icon className="h-4.5 w-4.5" />
             </div>
           </Card>
@@ -128,15 +161,15 @@ export const AdminDashboard: React.FC = () => {
               <AreaChart data={data.charts.monthly_revenue}>
                 <defs>
                   <linearGradient id="revGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#C6FF3D" stopOpacity={0.35} />
-                    <stop offset="95%" stopColor="#C6FF3D" stopOpacity={0} />
+                    <stop offset="5%" stopColor={pal.accent} stopOpacity={0.35} />
+                    <stop offset="95%" stopColor={pal.accent} stopOpacity={0} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#2A2E37" />
-                <XAxis dataKey="month" stroke="#A0A3AA" fontSize={11} />
-                <YAxis stroke="#A0A3AA" fontSize={11} />
+                <CartesianGrid strokeDasharray="3 3" stroke={pal.grid} />
+                <XAxis dataKey="month" stroke={pal.axis} fontSize={11} />
+                <YAxis stroke={pal.axis} fontSize={11} />
                 <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Area type="monotone" dataKey="revenue" stroke="#C6FF3D" strokeWidth={2} fill="url(#revGrad)" />
+                <Area type="monotone" dataKey="revenue" stroke={pal.accent} strokeWidth={2.5} fill="url(#revGrad)" />
               </AreaChart>
             </ResponsiveContainer>
           </div>
@@ -147,11 +180,11 @@ export const AdminDashboard: React.FC = () => {
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data.charts.membership_sales}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#2A2E37" />
-                <XAxis dataKey="month" stroke="#A0A3AA" fontSize={11} />
-                <YAxis stroke="#A0A3AA" fontSize={11} allowDecimals={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke={pal.grid} />
+                <XAxis dataKey="month" stroke={pal.axis} fontSize={11} />
+                <YAxis stroke={pal.axis} fontSize={11} allowDecimals={false} />
                 <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Bar dataKey="sales" fill="#C6FF3D" radius={[6, 6, 0, 0]} />
+                <Bar dataKey="sales" fill={pal.accent} radius={[8, 8, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -177,7 +210,7 @@ export const AdminDashboard: React.FC = () => {
                   ))}
                 </Pie>
                 <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Legend wrapperStyle={{ fontSize: '12px', color: '#A0A3AA' }} />
+                <Legend wrapperStyle={{ fontSize: '12px', color: pal.axis }} />
               </PieChart>
             </ResponsiveContainer>
           </div>
@@ -188,11 +221,11 @@ export const AdminDashboard: React.FC = () => {
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data.charts.popular_plans} layout="vertical">
-                <CartesianGrid strokeDasharray="3 3" stroke="#2A2E37" />
-                <XAxis type="number" stroke="#A0A3AA" fontSize={11} allowDecimals={false} />
-                <YAxis dataKey="plan" type="category" stroke="#A0A3AA" fontSize={11} width={100} />
+                <CartesianGrid strokeDasharray="3 3" stroke={pal.grid} />
+                <XAxis type="number" stroke={pal.axis} fontSize={11} allowDecimals={false} />
+                <YAxis dataKey="plan" type="category" stroke={pal.axis} fontSize={11} width={100} />
                 <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Bar dataKey="members" fill="#22C55E" radius={[0, 6, 6, 0]} />
+                <Bar dataKey="members" fill={pal.pie[0]} radius={[0, 8, 8, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -203,11 +236,11 @@ export const AdminDashboard: React.FC = () => {
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data.charts.payment_methods}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#2A2E37" />
-                <XAxis dataKey="method" stroke="#A0A3AA" fontSize={11} />
-                <YAxis stroke="#A0A3AA" fontSize={11} />
+                <CartesianGrid strokeDasharray="3 3" stroke={pal.grid} />
+                <XAxis dataKey="method" stroke={pal.axis} fontSize={11} />
+                <YAxis stroke={pal.axis} fontSize={11} />
                 <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Bar dataKey="amount" fill="#38BDF8" radius={[6, 6, 0, 0]} />
+                <Bar dataKey="amount" fill={pal.pie[1] === '#EC4899' ? '#EC4899' : '#38BDF8'} radius={[8, 8, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -218,11 +251,11 @@ export const AdminDashboard: React.FC = () => {
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={data.charts.registration_trends}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#2A2E37" />
-                <XAxis dataKey="month" stroke="#A0A3AA" fontSize={11} />
-                <YAxis stroke="#A0A3AA" fontSize={11} allowDecimals={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke={pal.grid} />
+                <XAxis dataKey="month" stroke={pal.axis} fontSize={11} />
+                <YAxis stroke={pal.axis} fontSize={11} allowDecimals={false} />
                 <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Line type="monotone" dataKey="registrations" stroke="#C6FF3D" strokeWidth={2.5} dot={{ fill: '#C6FF3D' }} />
+                <Line type="monotone" dataKey="registrations" stroke={pal.accent} strokeWidth={2.5} dot={{ fill: pal.accent, r: 4 }} />
               </LineChart>
             </ResponsiveContainer>
           </div>

@@ -1,7 +1,7 @@
 export type UserRole = 'CUSTOMER' | 'STAFF' | 'OWNER'
 export type MembershipStatus = 'PENDING' | 'ACTIVE' | 'EXPIRED' | 'CANCELLED' | 'SUSPENDED'
 export type PaymentStatus = 'CREATED' | 'PENDING' | 'SUCCESS' | 'FAILED' | 'REFUNDED' | 'PARTIALLY_REFUNDED'
-export type PaymentMethod = 'RAZORPAY' | 'CASH_AT_GYM' | 'UPI_AT_GYM'
+export type PaymentMethod = 'UPI_QR' | 'CASH_AT_GYM' | 'UPI_AT_GYM'
 export type DiscountType = 'PERCENTAGE' | 'FIXED_AMOUNT' | 'SPECIAL_PRICE'
 export type RenewalPolicy = 'STACK_AFTER_EXPIRY' | 'START_ON_PAYMENT'
 export type RegistrationStatus = 'DRAFT' | 'PENDING_PAYMENT' | 'COMPLETED' | 'CANCELLED'
@@ -17,6 +17,8 @@ export interface UserSummary {
   is_mobile_verified: boolean
   is_email_verified: boolean
   profile_completed: boolean
+  totp_enabled?: boolean
+  must_change_password?: boolean
   permissions: string[]
   has_active_membership: boolean
   access_stage: string
@@ -24,11 +26,36 @@ export interface UserSummary {
 }
 
 export interface AuthResponse {
-  access_token: string
-  refresh_token: string
+  access_token?: string | null
+  refresh_token?: string | null
   token_type: string
   expires_in: number
-  user: UserSummary
+  user?: UserSummary | null
+  requires_2fa?: boolean
+  enrollment_required?: boolean
+  challenge_token?: string | null
+}
+
+export interface TwoFactorEnrollResponse {
+  secret: string
+  otpauth_uri: string
+  issuer: string
+  account_email: string
+}
+
+export interface TwoFactorEnableResponse {
+  message: string
+  recovery_codes: string[]
+  auth?: AuthResponse | null
+}
+
+export interface SessionItem {
+  id: string
+  user_agent?: string | null
+  ip_address?: string | null
+  created_at: string
+  expires_at: string
+  is_current: boolean
 }
 
 export interface Plan {
@@ -218,8 +245,10 @@ export interface GymSettings {
   tax_rate: string | number
   allow_coupon_stacking: boolean
   currency_symbol: string
-  online_payment_enabled: boolean
-  razorpay_key_id: string | null
+  upi_id: string | null
+  upi_payee_name: string | null
+  upi_qr_configured: boolean
+  upi_qr_updated_at: string | null
 }
 
 export interface NotificationItem {
@@ -283,11 +312,11 @@ export interface StaffInvitation {
 }
 
 export type MembershipRequestStatus =
-  | 'PENDING_ADMIN_REVIEW'
+  | 'REQUESTED'
+  | 'QR_SENT'
+  | 'PAYMENT_SUBMITTED'
+  | 'UNDER_REVIEW'
   | 'APPROVED'
-  | 'PAYMENT_LINK_SENT'
-  | 'PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION'
-  | 'ACTIVATED'
   | 'REJECTED'
   | 'CANCELLED'
 
@@ -348,8 +377,19 @@ export interface MembershipRequest {
   reviewed_at: string | null
   rejection_reason: string | null
   notes: string | null
-  active_payment_link: PaymentLink | null
-  payment_links: PaymentLink[]
+  qr_sent_at: string | null
+  qr_sent_by_name: string | null
+  has_qr_code: boolean
+  upi_id: string | null
+  upi_payee_name: string | null
+  upi_instructions: string | null
+  payment_reference: string | null
+  has_screenshot: boolean
+  proof_submitted_at: string | null
+  proof_notes: string | null
+  admin_notes: string | null
+  approved_by_name: string | null
+  approved_at: string | null
   payments: RequestPaymentSummary[]
   activated_membership_number: string | null
   created_at: string

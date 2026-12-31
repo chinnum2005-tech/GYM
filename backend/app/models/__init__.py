@@ -1,6 +1,7 @@
 from app.models.entities import (
     AdminProfile,
     AuditLog,
+    ContactChangeRequest,
     Coupon,
     CouponRedemption,
     CustomerProfile,
@@ -11,10 +12,12 @@ from app.models.entities import (
     MembershipRequest,
     Notification,
     OtpCode,
+    PasswordResetToken,
     Payment,
     PaymentLink,
     PaymentTransaction,
     Permission,
+    RecoveryCode,
     RefreshToken,
     Registration,
     Role,
@@ -46,4 +49,7 @@ __all__ = [
     "Permission",
     "StaffPermission",
     "StaffInvitation",
+    "RecoveryCode",
+    "PasswordResetToken",
+    "ContactChangeRequest",
 ]

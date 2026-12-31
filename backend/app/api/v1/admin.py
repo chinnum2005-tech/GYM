@@ -6,7 +6,7 @@ from decimal import Decimal
 from io import StringIO
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,7 @@ from app.core.database import get_db
 from app.core.events import event_broker
 from app.core.permissions import ALL_PERMISSION_KEYS, PERMISSION_DEFINITIONS
 from app.core.rate_limit import client_ip
+from app.core.uploads import read_stored_image, save_validated_image
 from app.core.security import (
     get_user_permissions,
     hash_password,
@@ -231,19 +232,19 @@ def get_dashboard(
 
     new_membership_requests = db.scalar(
         select(func.count(MembershipRequest.id)).where(
-            MembershipRequest.status == MembershipRequestStatus.PENDING_ADMIN_REVIEW
+            MembershipRequest.status == MembershipRequestStatus.REQUESTED
         )
     ) or 0
     approved_awaiting_payment = db.scalar(
         select(func.count(MembershipRequest.id)).where(
-            MembershipRequest.status.in_(
-                [MembershipRequestStatus.APPROVED, MembershipRequestStatus.PAYMENT_LINK_SENT]
-            )
+            MembershipRequest.status == MembershipRequestStatus.QR_SENT
         )
     ) or 0
     payments_awaiting_confirmation = db.scalar(
         select(func.count(MembershipRequest.id)).where(
-            MembershipRequest.status == MembershipRequestStatus.PAYMENT_RECEIVED_PENDING_ADMIN_CONFIRMATION
+            MembershipRequest.status.in_(
+                [MembershipRequestStatus.PAYMENT_SUBMITTED, MembershipRequestStatus.UNDER_REVIEW]
+            )
         )
     ) or 0
     pending_staff_invitations = db.scalar(
@@ -465,14 +466,18 @@ def update_customer(
             if db.scalar(select(User).where(User.email == new_email, User.id != u.id)):
                 raise HTTPException(status_code=409, detail="Email already in use.")
             u.email = new_email
+            u.is_email_verified = False
     if "phone" in data and data["phone"]:
         new_phone = "".join(ch for ch in data["phone"] if ch.isdigit())
         if new_phone != u.phone:
             if db.scalar(select(User).where(User.phone == new_phone, User.id != u.id)):
                 raise HTTPException(status_code=409, detail="Phone number already in use.")
             u.phone = new_phone
+            u.is_mobile_verified = False
     if "is_active" in data and data["is_active"] is not None:
         u.is_active = data["is_active"]
+        if not data["is_active"]:
+            _revoke_all_user_sessions(db, u.id)
     for field in ("full_name", "date_of_birth", "gender", "address", "emergency_contact_name", "emergency_contact_phone", "fitness_goal"):
         if field in data:
             setattr(p, field, data[field])
@@ -811,7 +816,7 @@ def admin_list_payments(
     if method_filter and method_filter.upper() != "ALL":
         mf = method_filter.upper()
         if mf == "ONLINE":
-            stmt = stmt.where(Payment.payment_method == PaymentMethod.RAZORPAY)
+            stmt = stmt.where(Payment.payment_method == PaymentMethod.UPI_QR)
         elif mf == "OFFLINE":
             stmt = stmt.where(Payment.payment_method.in_([PaymentMethod.CASH_AT_GYM, PaymentMethod.UPI_AT_GYM]))
         else:
@@ -1347,6 +1352,9 @@ def _revoke_all_user_sessions(db: Session, user_id: UUID) -> None:
     now = utcnow()
     for t in tokens:
         t.revoked_at = now
+    u = db.get(User, user_id)
+    if u is not None:
+        u.token_version = int(u.token_version or 0) + 1
 
 
 @router.get("/permissions", response_model=list[PermissionItemResponse])
@@ -1690,6 +1698,29 @@ def admin_update_staff(
     )
 
 
+@router.post("/staff/{staff_id}/revoke-sessions", response_model=MessageResponse)
+def admin_revoke_staff_sessions(
+    staff_id: UUID,
+    request: Request,
+    actor: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+):
+    u = db.get(User, staff_id)
+    if u is None or u.role != UserRole.STAFF:
+        raise HTTPException(status_code=404, detail="Staff member not found.")
+    _revoke_all_user_sessions(db, u.id)
+    record_audit_log(
+        db,
+        actor=actor,
+        action="STAFF_SESSIONS_REVOKED",
+        entity_type="User",
+        entity_id=u.id,
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    return MessageResponse(message="All active sessions for this staff member have been revoked.")
+
+
 # ---------------------------------------------------------------------------
 # 10. Settings & Audit Logs
 # ---------------------------------------------------------------------------
@@ -1720,8 +1751,68 @@ def admin_get_settings(
         tax_rate=money(gs.tax_rate),
         allow_coupon_stacking=gs.allow_coupon_stacking,
         currency_symbol=gs.currency_symbol,
-        online_payment_enabled=settings.razorpay_enabled,
-        razorpay_key_id=settings.RAZORPAY_KEY_ID if settings.razorpay_enabled else None,
+        upi_id=gs.upi_id,
+        upi_payee_name=gs.upi_payee_name or gs.gym_name,
+        upi_qr_configured=bool(gs.upi_qr_image_path),
+        upi_qr_updated_at=gs.upi_qr_updated_at,
+    )
+
+
+@router.post("/settings/upi-qr", response_model=GymSettingsPublic)
+async def admin_upload_upi_qr(
+    request: Request,
+    file: UploadFile = File(...),
+    upi_id: str | None = Form(default=None),
+    upi_payee_name: str | None = Form(default=None),
+    actor: User = Depends(require_permission("manage_gym_settings")),
+    db: Session = Depends(get_db),
+):
+    rel_path, _mime = await save_validated_image(file, "qr")
+    gs = get_or_create_settings(db)
+    gs.upi_qr_image_path = rel_path
+    gs.upi_qr_updated_at = utcnow()
+    if upi_id is not None:
+        gs.upi_id = upi_id.strip() or None
+    if upi_payee_name is not None:
+        gs.upi_payee_name = upi_payee_name.strip() or None
+
+    record_audit_log(
+        db,
+        actor=actor,
+        action="UPLOAD_UPI_QR",
+        entity_type="GymSettings",
+        entity_id=gs.id,
+        new_value={"upi_id": gs.upi_id, "upi_payee_name": gs.upi_payee_name},
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    db.refresh(gs)
+    event_broker.publish("settings_updated", {"gym_name": gs.gym_name, "upi_qr_updated": True})
+    return admin_get_settings(actor, db)
+
+
+@router.get("/settings/upi-qr")
+def admin_get_upi_qr_image(
+    actor: User = Depends(require_staff_or_owner),
+    db: Session = Depends(get_db),
+):
+    if actor.role != UserRole.OWNER:
+        perms = get_user_permissions(db, actor)
+        if not any(p in perms for p in ("manage_gym_settings", "send_payment_links", "view_payments", "view_membership_requests", "confirm_payments")):
+            raise HTTPException(status_code=403, detail="Permission denied.")
+    gs = get_or_create_settings(db)
+    if not gs.upi_qr_image_path:
+        raise HTTPException(status_code=404, detail="No UPI QR code has been uploaded yet.")
+    data, mime = read_stored_image(gs.upi_qr_image_path)
+    ext = "png" if mime == "image/png" else ("webp" if mime == "image/webp" else "jpg")
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'inline; filename="md-fitness-upi-qr.{ext}"',
+        },
     )
 
 

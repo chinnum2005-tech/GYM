@@ -85,7 +85,7 @@ export const AdminPayments: React.FC = () => {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-display font-bold text-white">Payments & Confirmations</h1>
-        <p className="text-sm text-muted mt-0.5">Verify offline cash/UPI payments, review Razorpay transactions, and process refunds.</p>
+        <p className="text-sm text-muted mt-0.5">Verify UPI QR, cash, and UPI-at-gym payments and manage manual refunds.</p>
       </div>
 
       <Card className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
@@ -107,7 +107,7 @@ export const AdminPayments: React.FC = () => {
         </Select>
         <Select value={methodFilter} onChange={(e) => setMethodFilter(e.target.value)}>
           <option value="ALL">All Methods</option>
-          <option value="ONLINE">Online (Razorpay)</option>
+          <option value="ONLINE">UPI QR Code</option>
           <option value="OFFLINE">Offline (Cash / UPI)</option>
           <option value="CASH_AT_GYM">Cash at Gym</option>
           <option value="UPI_AT_GYM">UPI at Gym</option>
