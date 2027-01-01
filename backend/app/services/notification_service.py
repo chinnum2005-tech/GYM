@@ -12,31 +12,47 @@ from app.models.entities import Notification
 from app.models.enums import NotificationType
 
 logger = logging.getLogger(__name__)
-settings = get_settings()
 
 
-def send_email_sync(to_email: str, subject: str, body: str) -> bool:
-    """Send an email via SMTP when configured; otherwise log cleanly without failing."""
-    if not settings.smtp_enabled:
+def send_email_sync(
+    to_email: str,
+    subject: str,
+    body: str,
+    *,
+    html_body: str | None = None,
+) -> bool:
+    """Send an email via SMTP (e.g. Brevo) when configured; otherwise log safely."""
+    cfg = get_settings()
+    if not cfg.smtp_enabled:
         logger.info("[EMAIL-NOT-CONFIGURED] To=%s Subject=%s", to_email, subject)
         return False
 
     try:
         msg = EmailMessage()
         msg["Subject"] = subject
-        msg["From"] = settings.SMTP_FROM_EMAIL
+        msg["From"] = f"{cfg.APP_NAME} <{cfg.smtp_from_email}>"
         msg["To"] = to_email
         msg.set_content(body)
+        if html_body:
+            msg.add_alternative(html_body, subtype="html")
 
-        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as server:
-            if settings.SMTP_USE_TLS:
-                server.starttls()
-            if settings.SMTP_USERNAME and settings.SMTP_PASSWORD:
-                server.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
-            server.send_message(msg)
+        port = int(cfg.SMTP_PORT)
+        if port == 465:
+            with smtplib.SMTP_SSL(cfg.SMTP_HOST.strip(), port, timeout=15) as server:
+                if cfg.smtp_username and cfg.smtp_password:
+                    server.login(cfg.smtp_username, cfg.smtp_password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(cfg.SMTP_HOST.strip(), port, timeout=15) as server:
+                if cfg.SMTP_USE_TLS:
+                    server.starttls()
+                if cfg.smtp_username and cfg.smtp_password:
+                    server.login(cfg.smtp_username, cfg.smtp_password)
+                server.send_message(msg)
+        logger.info("Sent email via SMTP to %s Subject=%s", to_email, subject)
         return True
-    except Exception:
-        logger.exception("Failed to send email to %s", to_email)
+    except Exception as exc:
+        logger.error("Failed to send email to %s (%s)", to_email, type(exc).__name__)
         return False
 
 

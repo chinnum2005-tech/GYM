@@ -10,6 +10,7 @@ import { AdminLayout } from './layouts/AdminLayout'
 import { LandingPage } from './pages/customer/LandingPage'
 import { PlansPage } from './pages/customer/PlansPage'
 import { AuthPage } from './pages/customer/AuthPage'
+import { ResetPasswordPage } from './pages/customer/ResetPasswordPage'
 import { SubmitRequestPage } from './pages/customer/SubmitRequestPage'
 import { ApplicationStatusPage } from './pages/customer/ApplicationStatusPage'
 import { CustomerDashboard } from './pages/customer/CustomerDashboard'
@@ -87,6 +88,7 @@ export const App: React.FC = () => {
         <Route path="/plans" element={<PlansPage />} />
         <Route path="/login" element={<AuthPage initialMode="login" />} />
         <Route path="/register" element={<AuthPage initialMode="register" />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/submit-request" element={<SubmitRequestPage />} />
         {/* Redirect legacy direct /checkout URL cleanly into controlled request workflow */}
         <Route path="/checkout" element={<SubmitRequestPage />} />

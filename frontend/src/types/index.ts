@@ -34,6 +34,11 @@ export interface AuthResponse {
   requires_2fa?: boolean
   enrollment_required?: boolean
   challenge_token?: string | null
+  requires_email_verification?: boolean
+  verification_email?: string | null
+  verification_expires_in_seconds?: number | null
+  message?: string | null
+  dev_otp_hint?: string | null
 }
 
 export interface TwoFactorEnrollResponse {

@@ -109,15 +109,16 @@ def test_postgresql_ddl_compiles_cleanly():
 
 
 def test_otp_verify_blocks_unauthenticated_and_cross_account(client):
-    r1 = client.post(
-        "/api/v1/auth/register",
-        json={"full_name": "Alice", "email": "alice@test.com", "phone": "9111111111", "password": "Password@123"},
+    from tests.conftest import register_and_verify
+
+    r1 = register_and_verify(
+        client,
+        {"full_name": "Alice", "email": "alice@test.com", "phone": "9111111111", "password": "Password@123"},
     )
-    r2 = client.post(
-        "/api/v1/auth/register",
-        json={"full_name": "Bob", "email": "bob@test.com", "phone": "9222222222", "password": "Password@123"},
+    r2 = register_and_verify(
+        client,
+        {"full_name": "Bob", "email": "bob@test.com", "phone": "9222222222", "password": "Password@123"},
     )
-    assert r1.status_code == 201 and r2.status_code == 201
     alice_token = r1.json()["access_token"]
 
     # Unauthenticated VERIFY_MOBILE must return 401
@@ -189,9 +190,11 @@ def test_admin_input_validation_csv_sanitization_and_offline_guards(client):
     )
 
     # 5. CSV formula injection sanitized & staff blocked from CSV export / settings / audit logs / refunds
-    cust = client.post(
-        "/api/v1/auth/register",
-        json={"full_name": "=CMD|' /C calc'!A0", "email": "evil@test.com", "phone": "9555555555", "password": "Password@123"},
+    from tests.conftest import register_and_verify
+
+    cust = register_and_verify(
+        client,
+        {"full_name": "=CMD|' /C calc'!A0", "email": "evil@test.com", "phone": "9555555555", "password": "Password@123"},
     )
     cust_headers = {"Authorization": f"Bearer {cust.json()['access_token']}"}
     plan_id = client.get("/api/v1/plans").json()[0]["id"]

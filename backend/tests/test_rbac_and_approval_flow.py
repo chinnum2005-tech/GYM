@@ -72,11 +72,12 @@ def test_scenarios_c_d_e_f_manual_qr_approval_and_access_gating(client, db_sessi
         data={"upi_id": "mdfitness@okaxis", "upi_payee_name": "MD Fitness"},
     )
 
-    reg = client.post(
-        "/api/v1/auth/register",
-        json={"full_name": "Priya", "email": "priya@mdfitness.gym", "phone": "9555555555", "password": "Password@123"},
+    from tests.conftest import register_and_verify
+
+    reg = register_and_verify(
+        client,
+        {"full_name": "Priya", "email": "priya@mdfitness.gym", "phone": "9555555555", "password": "Password@123"},
     )
-    assert reg.status_code == 201
     ch = {"Authorization": f"Bearer {reg.json()['access_token']}"}
 
     # Stage A: No active membership -> dashboard 403

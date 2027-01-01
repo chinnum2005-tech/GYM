@@ -160,16 +160,17 @@ def test_cookie_attributes_csrf_origin_blocking_and_cors(client, monkeypatch):
     monkeypatch.setenv("COOKIE_SAMESITE", "none")
     get_settings.cache_clear()
     try:
-        reg = client.post(
-            "/api/v1/auth/register",
-            json={
+        from tests.conftest import register_and_verify
+
+        reg = register_and_verify(
+            client,
+            {
                 "full_name": "Cookie User",
                 "email": "cookie@test.com",
                 "phone": "9600000001",
                 "password": "StrongPassword@123",
             },
         )
-        assert reg.status_code == 201
         set_cookie = reg.headers.get("set-cookie", "").lower()
         assert "refresh_token=" in set_cookie
         assert "httponly" in set_cookie
@@ -441,9 +442,11 @@ def test_cross_instance_owner_session_revocation(client, db_session):
 
 
 def test_csrf_referer_and_missing_headers_blocked_in_production(client, monkeypatch):
-    reg = client.post(
-        "/api/v1/auth/register",
-        json={
+    from tests.conftest import register_and_verify
+
+    reg = register_and_verify(
+        client,
+        {
             "full_name": "Csrf User",
             "email": "csrf2@test.com",
             "phone": "9622222222",

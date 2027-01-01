@@ -14,7 +14,7 @@ interface AuthContextValue {
   hasPermission: (key: string) => boolean
   login: (identifier: string, password: string, portal?: 'customer' | 'admin') => Promise<AuthResponse>
   completeAuth: (auth: AuthResponse) => UserSummary | null
-  register: (payload: { full_name: string; email: string; phone: string; password: string }) => Promise<UserSummary>
+  register: (payload: { full_name: string; email: string; phone: string; password: string }) => Promise<AuthResponse>
   logout: () => Promise<void>
   logoutAll: () => Promise<void>
   refreshUser: () => Promise<void>
@@ -74,13 +74,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   )
 
   const register = useCallback(
-    async (payload: { full_name: string; email: string; phone: string; password: string }) => {
+    async (payload: { full_name: string; email: string; phone: string; password: string }): Promise<AuthResponse> => {
       const { data } = await api.post<AuthResponse>('/auth/register', payload)
-      if (!data.access_token || !data.user) {
-        throw new Error('Registration did not return a valid session.')
+      if (data.access_token && data.user && !data.requires_email_verification) {
+        completeAuth(data)
       }
-      completeAuth(data)
-      return data.user
+      return data
     },
     [completeAuth]
   )

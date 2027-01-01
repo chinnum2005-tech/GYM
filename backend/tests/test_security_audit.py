@@ -30,16 +30,14 @@ from app.models.entities import (
 )
 from app.models.enums import OtpPurpose, StaffInvitationStatus, UserRole
 from app.services.otp_service import issue_otp
-from tests.conftest import login_token
+from tests.conftest import login_token, register_and_verify
 
 
 def _register_customer(client, name: str, email: str, phone: str, password: str = "StrongPass@123"):
-    r = client.post(
-        "/api/v1/auth/register",
-        json={"full_name": name, "email": email, "phone": phone, "password": password},
-    )
-    assert r.status_code == 201, r.text
-    return r.json()
+    return register_and_verify(
+        client,
+        {"full_name": name, "email": email, "phone": phone, "password": password},
+    ).json()
 
 
 # ---------------------------------------------------------------------------
@@ -280,8 +278,9 @@ def test_password_reset_link_single_use_expiry_and_session_invalidation(client, 
     # Extract raw token by capturing email body
     captured = {}
 
-    def _capture_email(_to, _subj, body):
+    def _capture_email(_to, _subj, body, **_kwargs):
         captured["body"] = body
+        return True
 
     # Wait around per-email limiter by resetting limiter for test flow
     rate_limiter.reset()

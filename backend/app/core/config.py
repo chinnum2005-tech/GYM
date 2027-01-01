@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     COOKIE_SAMESITE: str = "lax"
     LOGIN_MAX_FAILED_ATTEMPTS: int = 5
     LOGIN_LOCKOUT_MINUTES: int = 15
-    PASSWORD_RESET_EXPIRE_MINUTES: int = 15
+    PASSWORD_RESET_EXPIRE_MINUTES: int = 30
     ENFORCE_OWNER_2FA: bool = True
     REQUIRE_STAFF_2FA: bool = False
     CORS_ORIGINS: List[str] = [
@@ -46,6 +46,7 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
     ]
     FRONTEND_BASE_URL: str = "http://localhost:5173"
+    APP_URL: str = ""  # Preferred canonical URL for email links; falls back to FRONTEND_BASE_URL
 
     DATABASE_URL: str = "postgresql+psycopg2://gym_user:gym_pass@localhost:5432/gym_db"
     REDIS_URL: str = ""
@@ -74,19 +75,29 @@ class Settings(BaseSettings):
             return [item.strip() for item in s.split(",") if item.strip()]
         return v
 
-    OTP_EXPIRE_MINUTES: int = 5
+    OTP_EXPIRE_MINUTES: int = 10
     OTP_MAX_ATTEMPTS: int = 5
     OTP_RESEND_COOLDOWN_SECONDS: int = 60
     OTP_PER_ACCOUNT_MAX_PER_HOUR: int = 5
     OTP_PER_IP_MAX_PER_HOUR: int = 20
     OTP_ABUSE_BLOCK_MINUTES: int = 15
     OTP_DEV_LOG_ONLY: bool = True
-    SMS_PROVIDER: str = "none"
+    OTP_HMAC_SECRET: str = ""  # Dedicated secret for keyed HMAC-SHA256 OTP hashing; falls back to SECRET_KEY
+    SMS_PROVIDER: str = "none"  # none | fast2sms | msg91 | twilio
     SMS_API_KEY: str = ""
     SMS_SENDER_ID: str = ""
+    SMS_TEMPLATE_ID: str = ""  # MSG91 DLT template_id or Fast2SMS DLT message ID
+    SMS_DEFAULT_COUNTRY_CODE: str = "91"
+    FAST2SMS_ROUTE: str = "otp"  # otp | dlt
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_FROM_NUMBER: str = ""
 
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
+    # Preferred Brevo / standard env var names (with legacy fallback aliases below)
+    SMTP_USER: str = ""
+    SMTP_KEY: str = ""
+    SENDER_EMAIL: str = ""
     SMTP_USERNAME: str = ""
     SMTP_PASSWORD: str = ""
     SMTP_FROM_EMAIL: str = "noreply@mdfitness.gym"
@@ -141,11 +152,44 @@ class Settings(BaseSettings):
                     raise ValueError(
                         "Production with DISTRIBUTED_RATE_LIMITING=true requires a valid REDIS_URL (redis:// or rediss://)."
                     )
+            sms_provider = (self.SMS_PROVIDER or "none").strip().lower()
+            if sms_provider not in {"none", "fast2sms", "msg91", "twilio"}:
+                raise ValueError("SMS_PROVIDER must be one of: none, fast2sms, msg91, twilio.")
+            if sms_provider != "none":
+                if not (self.SMS_API_KEY or "").strip():
+                    raise ValueError(f"SMS_API_KEY is required when SMS_PROVIDER='{sms_provider}'.")
+                if sms_provider == "msg91" and not (self.SMS_TEMPLATE_ID or "").strip():
+                    raise ValueError("SMS_TEMPLATE_ID (DLT template ID) is required when SMS_PROVIDER='msg91'.")
+                if sms_provider == "twilio":
+                    if not (self.TWILIO_ACCOUNT_SID or "").strip():
+                        raise ValueError("TWILIO_ACCOUNT_SID is required when SMS_PROVIDER='twilio'.")
+                    if not ((self.TWILIO_FROM_NUMBER or "").strip() or (self.SMS_SENDER_ID or "").strip()):
+                        raise ValueError("TWILIO_FROM_NUMBER (or SMS_SENDER_ID) is required when SMS_PROVIDER='twilio'.")
         return self
 
     @property
+    def app_base_url(self) -> str:
+        return (self.APP_URL.strip() or self.FRONTEND_BASE_URL.strip() or "http://localhost:5173").rstrip("/")
+
+    @property
+    def effective_otp_hmac_secret(self) -> str:
+        return self.OTP_HMAC_SECRET.strip() or self.SECRET_KEY
+
+    @property
+    def smtp_username(self) -> str:
+        return self.SMTP_USER.strip() or self.SMTP_USERNAME.strip()
+
+    @property
+    def smtp_password(self) -> str:
+        return self.SMTP_KEY.strip() or self.SMTP_PASSWORD.strip()
+
+    @property
+    def smtp_from_email(self) -> str:
+        return self.SENDER_EMAIL.strip() or self.SMTP_FROM_EMAIL.strip()
+
+    @property
     def smtp_enabled(self) -> bool:
-        return bool(self.SMTP_HOST.strip() and self.SMTP_FROM_EMAIL.strip())
+        return bool(self.SMTP_HOST.strip() and self.smtp_from_email)
 
 
 @lru_cache

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.rate_limit import rate_limiter
-from app.core.security import generate_otp_code, hash_token, utcnow
+from app.core.security import generate_otp_code, hash_otp_code, utcnow
 from app.models.entities import OtpCode
 from app.models.enums import OtpPurpose
 from app.services.audit import record_audit_log
@@ -42,21 +42,171 @@ def _is_dev_log_enabled() -> bool:
     return cfg.ENVIRONMENT.lower() == "development" and bool(cfg.OTP_DEV_LOG_ONLY)
 
 
-def _dispatch_otp(target: str, code: str, purpose: OtpPurpose) -> None:
+def _format_phone_numbers(target: str, default_country_code: str) -> tuple[str, str]:
+    """Return (local_digits, full_digits_with_country_code) for SMS providers."""
+    digits = "".join(ch for ch in target if ch.isdigit())
+    cc = "".join(ch for ch in (default_country_code or "91") if ch.isdigit()) or "91"
+    if len(digits) == 10:
+        return digits, f"{cc}{digits}"
+    if digits.startswith(cc) and len(digits) == len(cc) + 10:
+        return digits[len(cc):], digits
+    return digits, digits
+
+
+def send_sms_otp(
+    target: str,
+    code: str,
+    *,
+    expire_minutes: int | None = None,
+    purpose_label: str = "Verification",
+) -> bool:
+    """Send an OTP code via the configured SMS gateway.
+
+    Returns True when dispatched via a live SMS provider, False when no SMS
+    provider is configured. Raises HTTP 502 if the configured provider fails.
+    """
+    import httpx
+
+    cfg = get_settings()
+    provider = (cfg.SMS_PROVIDER or "none").strip().lower()
+    api_key = (cfg.SMS_API_KEY or "").strip()
+    if provider == "none" or not api_key:
+        return False
+
+    masked = _mask_target(target)
+    local_num, intl_num = _format_phone_numbers(target, cfg.SMS_DEFAULT_COUNTRY_CODE)
+    ttl = expire_minutes if expire_minutes is not None else cfg.OTP_EXPIRE_MINUTES
+    body_text = (
+        f"Your {cfg.APP_NAME} {purpose_label} OTP is {code}. "
+        f"It expires in {ttl} minutes. Do not share this code."
+    )
+
+    try:
+        if provider == "fast2sms":
+            route = (cfg.FAST2SMS_ROUTE or "otp").strip().lower()
+            payload: dict[str, str] = {
+                "route": route,
+                "variables_values": code,
+                "numbers": local_num,
+            }
+            if route == "dlt":
+                if not cfg.SMS_SENDER_ID.strip() or not cfg.SMS_TEMPLATE_ID.strip():
+                    raise ValueError("FAST2SMS_ROUTE=dlt requires SMS_SENDER_ID and SMS_TEMPLATE_ID.")
+                payload["sender_id"] = cfg.SMS_SENDER_ID.strip()
+                payload["message"] = cfg.SMS_TEMPLATE_ID.strip()
+            resp = httpx.post(
+                "https://www.fast2sms.com/dev/bulkV2",
+                headers={"authorization": api_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            data = resp.json() if resp.content else {}
+            if isinstance(data, dict) and data.get("return") is False:
+                raise RuntimeError(f"Fast2SMS rejected OTP request: {data.get('message', 'unknown error')}")
+
+        elif provider == "msg91":
+            template_id = (cfg.SMS_TEMPLATE_ID or "").strip()
+            if not template_id:
+                raise ValueError("SMS_TEMPLATE_ID is required for MSG91.")
+            resp = httpx.post(
+                "https://control.msg91.com/api/v5/otp",
+                headers={"authkey": api_key, "Content-Type": "application/json"},
+                params={
+                    "template_id": template_id,
+                    "mobile": intl_num,
+                    "otp": code,
+                    "otp_expiry": str(ttl),
+                },
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            data = resp.json() if resp.content else {}
+            if isinstance(data, dict) and str(data.get("type", "")).lower() == "error":
+                raise RuntimeError(f"MSG91 rejected OTP request: {data.get('message', 'unknown error')}")
+
+        elif provider == "twilio":
+            account_sid = (cfg.TWILIO_ACCOUNT_SID or "").strip()
+            from_number = (cfg.TWILIO_FROM_NUMBER or cfg.SMS_SENDER_ID or "").strip()
+            if not account_sid or not from_number:
+                raise ValueError("TWILIO_ACCOUNT_SID and TWILIO_FROM_NUMBER are required for Twilio.")
+            resp = httpx.post(
+                f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json",
+                auth=(account_sid, api_key),
+                data={
+                    "From": from_number,
+                    "To": f"+{intl_num}",
+                    "Body": body_text,
+                },
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+
+        else:
+            raise ValueError(f"Unsupported SMS_PROVIDER: {provider}")
+
+        logger.info("Dispatched SMS OTP via %s to %s", provider, masked)
+        return True
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "SMS OTP provider %s returned HTTP %s for %s",
+            provider,
+            exc.response.status_code,
+            masked,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to send verification SMS right now. Please try again shortly.",
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "Failed to dispatch SMS OTP via %s to %s (%s)",
+            provider,
+            masked,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to send verification SMS right now. Please try again shortly.",
+        ) from exc
+
+
+def _dispatch_otp(target: str, code: str, purpose: OtpPurpose) -> bool:
+    """Dispatch OTP via email or SMS. Returns True if delivered via live email/SMS provider."""
     cfg = get_settings()
     label = purpose.value.replace("_", " ").title()
     masked = _mask_target(target)
     if "@" in target:
-        send_email_sync(
-            target,
-            f"{cfg.APP_NAME} - Verification Code",
-            f"Your {label} OTP code is {code}. It expires in {cfg.OTP_EXPIRE_MINUTES} minutes. Do not share this code.",
+        subject = (
+            f"{cfg.APP_NAME} — Verify Your Email Address"
+            if purpose == OtpPurpose.VERIFY_EMAIL
+            else f"{cfg.APP_NAME} — Verification Code"
         )
-    elif cfg.SMS_PROVIDER.lower() != "none" and cfg.SMS_API_KEY:
-        # Provider hook for SMS gateways (MSG91 / Twilio / Fast2SMS) configured via env.
-        # Actual HTTP dispatch requires live SMS gateway credentials.
-        logger.info("Dispatching SMS OTP via %s to %s", cfg.SMS_PROVIDER, masked)
-    elif _is_dev_log_enabled():
+        plain = (
+            f"Your {cfg.APP_NAME} {label} code is: {code}\n\n"
+            f"This code expires in {cfg.OTP_EXPIRE_MINUTES} minutes and can only be used once.\n"
+            "If you did not request this, you can safely ignore this email."
+        )
+        html = (
+            f"<div style=\"font-family:Inter,Arial,sans-serif;background:#0b0d12;color:#f4f4f5;padding:32px;\">"
+            f"<div style=\"max-width:480px;margin:0 auto;background:#141821;border:1px solid #262c3a;border-radius:16px;padding:28px;\">"
+            f"<h2 style=\"margin:0 0 8px;color:#ffffff;font-size:20px;\">{cfg.APP_NAME}</h2>"
+            f"<p style=\"margin:0 0 18px;color:#a1a1aa;font-size:14px;\">{label} Verification Code</p>"
+            f"<div style=\"font-size:32px;letter-spacing:8px;font-weight:700;text-align:center;color:#f97316;"
+            f"background:#0b0d12;border:1px solid #262c3a;border-radius:12px;padding:16px 12px;margin:16px 0;\">{code}</div>"
+            f"<p style=\"margin:16px 0 0;color:#a1a1aa;font-size:13px;\">This code expires in <strong>{cfg.OTP_EXPIRE_MINUTES} minutes</strong> and can only be used once.</p>"
+            f"<p style=\"margin:12px 0 0;color:#71717a;font-size:12px;\">Do not share this code with anyone. If you did not request it, ignore this email.</p>"
+            f"</div></div>"
+        )
+        sent = send_email_sync(target, subject, plain, html_body=html)
+        if not sent and _is_dev_log_enabled():
+            logger.info("[OTP-DEV] Target=%s Purpose=%s Code=%s", masked, purpose.value, code)
+        return sent
+    if send_sms_otp(target, code, expire_minutes=cfg.OTP_EXPIRE_MINUTES, purpose_label=label):
+        return True
+    if _is_dev_log_enabled():
         # STRICTLY guarded: never logs OTP values outside explicit local development mode.
         logger.info("[OTP-DEV] Target=%s Purpose=%s Code=%s", masked, purpose.value, code)
     else:
@@ -65,6 +215,7 @@ def _dispatch_otp(target: str, code: str, purpose: OtpPurpose) -> None:
             masked,
             purpose.value,
         )
+    return False
 
 
 def issue_otp(
@@ -144,15 +295,19 @@ def issue_otp(
     otp = OtpCode(
         target=norm,
         purpose=purpose,
-        code_hash=hash_token(f"{norm}:{purpose.value}:{code}"),
+        code_hash=hash_otp_code(norm, purpose.value, code),
         expires_at=expires_at,
     )
     db.add(otp)
     db.flush()
 
-    _dispatch_otp(norm, code, purpose)
+    try:
+        sent_via_provider = _dispatch_otp(norm, code, purpose)
+    except Exception:
+        db.rollback()
+        raise
 
-    dev_hint = code if _is_dev_log_enabled() else None
+    dev_hint = code if (_is_dev_log_enabled() and not sent_via_provider) else None
     return otp, dev_hint
 
 
@@ -212,7 +367,7 @@ def verify_otp_code(
             detail="Maximum verification attempts exceeded. Please request a new code later.",
         )
 
-    expected_hash = hash_token(f"{norm}:{purpose.value}:{code.strip()}")
+    expected_hash = hash_otp_code(norm, purpose.value, code)
     if not hmac.compare_digest(otp.code_hash, expected_hash):
         otp.attempts += 1
         if otp.attempts >= cfg.OTP_MAX_ATTEMPTS:

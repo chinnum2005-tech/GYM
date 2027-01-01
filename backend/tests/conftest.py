@@ -58,6 +58,7 @@ def db_session():
         role=UserRole.OWNER,
         is_active=True,
         is_mobile_verified=True,
+        is_email_verified=True,
     )
     db.add(owner)
     db.flush()
@@ -70,6 +71,7 @@ def db_session():
         role=UserRole.STAFF,
         is_active=True,
         is_mobile_verified=True,
+        is_email_verified=True,
     )
     db.add(staff)
     db.flush()
@@ -115,3 +117,38 @@ def login_token(client: TestClient, identifier: str, password: str, portal: str 
     r = client.post("/api/v1/auth/login", json=payload)
     assert r.status_code == 200, r.text
     return r.json()["access_token"]
+
+
+def register_and_verify(client: TestClient, payload: dict):
+    """Register a customer and complete email OTP verification (returning the verify Response)."""
+    import re
+    from unittest.mock import patch
+
+    sent_bodies: list[str] = []
+
+    def _capture_email(_to, _subject, body, *, html_body=None):
+        sent_bodies.append(body)
+        return True
+
+    with patch("app.services.otp_service.send_email_sync", side_effect=_capture_email):
+        reg = client.post("/api/v1/auth/register", json=payload)
+    assert reg.status_code == 201, reg.text
+    data = reg.json()
+    if data.get("requires_email_verification"):
+        code = data.get("dev_otp_hint")
+        if not code and sent_bodies:
+            m = re.search(r"\b(\d{6})\b", sent_bodies[-1])
+            code = m.group(1) if m else None
+        assert code, "Expected verification OTP to be sent during register_and_verify"
+        vr = client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": payload["email"], "code": code},
+        )
+        assert vr.status_code == 200, vr.text
+        lr = client.post(
+            "/api/v1/auth/login",
+            json={"identifier": payload["email"], "password": payload["password"]},
+        )
+        assert lr.status_code == 200, lr.text
+        return lr
+    return reg

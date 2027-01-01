@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { CheckCircle2, Save, ShieldCheck } from 'lucide-react'
+import { Phone, Save } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
@@ -16,9 +16,6 @@ export const ProfilePage: React.FC = () => {
   })
 
   const [form, setForm] = useState<Partial<CustomerProfile>>({})
-  const [otpSent, setOtpSent] = useState(false)
-  const [otpCode, setOtpCode] = useState('')
-  const [devHint, setDevHint] = useState<string | null>(null)
 
   useEffect(() => {
     if (profile) setForm(profile)
@@ -45,39 +42,6 @@ export const ProfilePage: React.FC = () => {
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
 
-  const sendOtp = async () => {
-    if (!profile) return
-    try {
-      const { data } = await api.post<{ message: string; dev_otp_hint?: string | null }>('/auth/send-otp', {
-        target: profile.phone,
-        purpose: 'VERIFY_MOBILE',
-      })
-      setOtpSent(true)
-      setDevHint(data.dev_otp_hint || null)
-      toast.success(data.message)
-    } catch (err) {
-      toast.error(extractErrorMessage(err))
-    }
-  }
-
-  const verifyOtp = async () => {
-    if (!profile) return
-    try {
-      await api.post('/auth/verify-otp', {
-        target: profile.phone,
-        code: otpCode,
-        purpose: 'VERIFY_MOBILE',
-      })
-      toast.success('Mobile number verified!')
-      setOtpSent(false)
-      setDevHint(null)
-      await refetch()
-      await refreshUser()
-    } catch (err) {
-      toast.error(extractErrorMessage(err))
-    }
-  }
-
   if (isLoading || !profile) return <LoadingScreen />
 
   return (
@@ -87,41 +51,13 @@ export const ProfilePage: React.FC = () => {
         <p className="text-sm text-muted mt-0.5">Manage your personal and emergency contact details.</p>
       </div>
 
-      <Card className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          {profile.is_mobile_verified ? (
-            <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0" />
-          ) : (
-            <ShieldCheck className="h-5 w-5 text-amber-300 shrink-0" />
-          )}
-          <div>
-            <p className="text-sm font-semibold text-white">
-              Mobile Number: {profile.phone}{' '}
-              <span className={profile.is_mobile_verified ? 'text-emerald-400 text-xs' : 'text-amber-300 text-xs'}>
-                ({profile.is_mobile_verified ? 'Verified' : 'Unverified'})
-              </span>
-            </p>
-            <p className="text-xs text-muted">Email: {profile.email}</p>
-          </div>
+      <Card className="p-5 flex items-center gap-3">
+        <Phone className="h-5 w-5 text-accent shrink-0" />
+        <div>
+          <p className="text-sm font-semibold text-white">Mobile Number: {profile.phone}</p>
+          <p className="text-xs text-muted">Email: {profile.email}</p>
         </div>
-        {!profile.is_mobile_verified && !otpSent && (
-          <Button variant="secondary" size="sm" onClick={sendOtp}>Verify via OTP</Button>
-        )}
       </Card>
-
-      {otpSent && (
-        <Card className="p-5 space-y-3 border-accent/30">
-          {devHint && (
-            <p className="text-xs text-amber-300">
-              Dev OTP Hint: <strong className="font-mono">{devHint}</strong>
-            </p>
-          )}
-          <div className="flex gap-2 items-end">
-            <Input label="Enter 6-digit OTP" value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
-            <Button onClick={verifyOtp}>Verify</Button>
-          </div>
-        </Card>
-      )}
 
       <Card className="p-6">
         <form

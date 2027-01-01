@@ -75,6 +75,20 @@ class AuthTokenResponse(BaseModel):
     requires_2fa: bool = False
     enrollment_required: bool = False
     challenge_token: str | None = None
+    requires_email_verification: bool = False
+    verification_email: str | None = None
+    verification_expires_in_seconds: int | None = None
+    message: str | None = None
+    dev_otp_hint: str | None = None
+
+
+class VerifyEmailRequest(BaseModel):
+    email: EmailStr
+    code: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+class ResendVerificationOtpRequest(BaseModel):
+    email: EmailStr
 
 
 class OtpSendResponse(BaseModel):

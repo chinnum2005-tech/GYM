@@ -49,6 +49,14 @@ def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def hash_otp_code(target: str, purpose_value: str, code: str) -> str:
+    """Compute keyed HMAC-SHA256 hash of an OTP using OTP_HMAC_SECRET (or SECRET_KEY)."""
+    cfg = get_settings()
+    secret = cfg.effective_otp_hmac_secret.encode("utf-8")
+    message = f"{target}:{purpose_value}:{code.strip()}".encode("utf-8")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
 def generate_secure_token(nbytes: int = 48) -> str:
     return secrets.token_urlsafe(nbytes)
 

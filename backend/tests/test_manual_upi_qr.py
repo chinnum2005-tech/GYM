@@ -19,12 +19,12 @@ _VALID_PNG = (
 
 
 def _register(client, name: str, email: str, phone: str) -> dict:
-    r = client.post(
-        "/api/v1/auth/register",
-        json={"full_name": name, "email": email, "phone": phone, "password": "StrongPassword@123"},
-    )
-    assert r.status_code == 201, r.text
-    return r.json()
+    from tests.conftest import register_and_verify
+
+    return register_and_verify(
+        client,
+        {"full_name": name, "email": email, "phone": phone, "password": "StrongPassword@123"},
+    ).json()
 
 
 def test_razorpay_endpoints_completely_removed(client):

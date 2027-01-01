@@ -91,6 +91,7 @@ class NotificationType(str, Enum):
 
 class OtpPurpose(str, Enum):
     VERIFY_MOBILE = "VERIFY_MOBILE"
+    VERIFY_EMAIL = "VERIFY_EMAIL"
     LOGIN = "LOGIN"
     PASSWORD_RESET = "PASSWORD_RESET"
 

@@ -67,6 +67,7 @@ from app.schemas.auth import (
     PasswordResetLinkResponse,
     RefreshRequest,
     RegisterRequest,
+    ResendVerificationOtpRequest,
     SendOtpRequest,
     SessionItemResponse,
     TwoFactorDisableRequest,
@@ -77,13 +78,14 @@ from app.schemas.auth import (
     TwoFactorRegenerateRecoveryRequest,
     TwoFactorVerifyRequest,
     UserSummary,
+    VerifyEmailRequest,
     VerifyOtpRequest,
 )
 from app.schemas.common import MessageResponse
 from app.schemas.requests import InvitationAcceptRequest, InvitationVerifyResponse
 from app.services.audit import record_audit_log
 from app.services.notification_service import send_email_sync
-from app.services.otp_service import _mask_target, _normalize_target, issue_otp, verify_otp_code
+from app.services.otp_service import _mask_target, _normalize_target, issue_otp, send_sms_otp, verify_otp_code
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -403,12 +405,15 @@ def verify_otp(
 def register_customer(
     payload: RegisterRequest,
     request: Request,
-    response: Response,
     db: Session = Depends(get_db),
 ):
-    rate_limiter.check(f"register:{client_ip(request)}", max_requests=10, window_seconds=300)
+    cfg = get_settings()
+    ip = client_ip(request)
     email = payload.email.lower().strip()
     phone = payload.phone.strip()
+
+    rate_limiter.check(f"register:{ip}", max_requests=10, window_seconds=300)
+    rate_limiter.check(f"register_email:{email}", max_requests=5, window_seconds=900)
 
     existing_email = db.scalar(select(User).where(User.email == email))
     if existing_email:
@@ -423,6 +428,7 @@ def register_customer(
         password_hash=hash_password(payload.password),
         role=UserRole.CUSTOMER,
         is_active=True,
+        is_email_verified=False,
     )
     db.add(user)
     db.flush()
@@ -440,10 +446,74 @@ def register_customer(
         action="CUSTOMER_REGISTERED",
         entity_type="User",
         entity_id=user.id,
-        new_value={"email": user.email, "phone": _mask_target(user.phone)},
-        ip_address=client_ip(request),
+        new_value={"email": user.email, "phone": _mask_target(user.phone), "email_verified": False},
+        ip_address=ip,
     )
-    return _issue_session_tokens(db, user, response, request)
+    _, dev_hint = issue_otp(db, user.email, OtpPurpose.VERIFY_EMAIL, ip_address=ip)
+    db.commit()
+
+    return AuthTokenResponse(
+        requires_email_verification=True,
+        verification_email=user.email,
+        verification_expires_in_seconds=cfg.OTP_EXPIRE_MINUTES * 60,
+        message="Account created. Enter the 6-digit verification code sent to your email.",
+        dev_otp_hint=dev_hint,
+    )
+
+
+@router.post("/verify-email", response_model=MessageResponse)
+def verify_email_otp(
+    payload: VerifyEmailRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    ip = client_ip(request)
+    email = payload.email.lower().strip()
+    rate_limiter.check(f"verify_email_ip:{ip}", max_requests=15, window_seconds=300)
+    rate_limiter.check(f"verify_email_addr:{email}", max_requests=10, window_seconds=300)
+
+    verify_otp_code(db, email, OtpPurpose.VERIFY_EMAIL, payload.code, ip_address=ip)
+
+    user = db.scalar(select(User).where(User.email == email))
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+    user.is_email_verified = True
+    record_audit_log(
+        db,
+        actor=user,
+        action="EMAIL_VERIFIED",
+        entity_type="User",
+        entity_id=user.id,
+        ip_address=ip,
+    )
+    db.commit()
+    return MessageResponse(message="Email verified successfully. Please sign in.")
+
+
+@router.post("/resend-verification-otp", response_model=OtpSendResponse)
+def resend_verification_otp(
+    payload: ResendVerificationOtpRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    cfg = get_settings()
+    ip = client_ip(request)
+    email = payload.email.lower().strip()
+    rate_limiter.check(f"resend_verify_ip:{ip}", max_requests=cfg.OTP_PER_IP_MAX_PER_HOUR, window_seconds=3600)
+    rate_limiter.check(f"resend_verify_email:{email}", max_requests=cfg.OTP_PER_ACCOUNT_MAX_PER_HOUR, window_seconds=3600)
+
+    user = db.scalar(select(User).where(User.email == email))
+    suppress = user is None or not user.is_active or bool(user.is_email_verified)
+    _, dev_hint = issue_otp(
+        db, email, OtpPurpose.VERIFY_EMAIL, ip_address=ip, suppress_delivery=suppress
+    )
+    db.commit()
+    return OtpSendResponse(
+        message="If that email needs verification, a new 6-digit code has been sent.",
+        expires_in_seconds=cfg.OTP_EXPIRE_MINUTES * 60,
+        dev_otp_hint=dev_hint,
+    )
 
 
 @router.post("/login", response_model=AuthTokenResponse)
@@ -554,6 +624,13 @@ def login(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email/mobile or password.",
+        )
+
+    if not user.is_email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email address before signing in.",
+            headers={"X-Auth-Reason": "EMAIL_NOT_VERIFIED"},
         )
 
     if payload.portal == "admin" and user.role == UserRole.CUSTOMER:
@@ -860,11 +937,31 @@ def request_password_reset_link(
                 expires_at=now + timedelta(minutes=cfg.PASSWORD_RESET_EXPIRE_MINUTES),
             )
         )
-        reset_url = f"{cfg.FRONTEND_BASE_URL.rstrip('/')}/reset-password?token={raw_token}"
-        send_email_sync(
+        reset_url = f"{cfg.app_base_url}/reset-password?token={raw_token}"
+        plain_body = (
+            f"Reset your {cfg.APP_NAME} password using this single-use link "
+            f"(expires in {cfg.PASSWORD_RESET_EXPIRE_MINUTES} minutes):\n\n"
+            f"{reset_url}\n\n"
+            "If you did not request this, you can safely ignore this email."
+        )
+        html_body = (
+            f"<div style=\"font-family:Inter,Arial,sans-serif;background:#0b0d12;color:#f4f4f5;padding:32px;\">"
+            f"<div style=\"max-width:480px;margin:0 auto;background:#141821;border:1px solid #262c3a;border-radius:16px;padding:28px;\">"
+            f"<h2 style=\"margin:0 0 8px;color:#ffffff;font-size:20px;\">{cfg.APP_NAME}</h2>"
+            f"<p style=\"margin:0 0 18px;color:#a1a1aa;font-size:14px;\">Password Reset Request</p>"
+            f"<p style=\"margin:0 0 20px;color:#e4e4e7;font-size:14px;line-height:1.5;\">Click the button below to choose a new password. This link expires in <strong>{cfg.PASSWORD_RESET_EXPIRE_MINUTES} minutes</strong> and can only be used once.</p>"
+            f"<p style=\"text-align:center;margin:24px 0;\">"
+            f"<a href=\"{reset_url}\" style=\"display:inline-block;background:#f97316;color:#0b0d12;text-decoration:none;font-weight:700;font-size:14px;padding:12px 24px;border-radius:10px;\">Reset Password</a>"
+            f"</p>"
+            f"<p style=\"margin:16px 0 0;color:#71717a;font-size:12px;word-break:break-all;\">Or paste this link into your browser:<br>{reset_url}</p>"
+            f"<p style=\"margin:12px 0 0;color:#71717a;font-size:12px;\">If you did not request this, you can safely ignore this email.</p>"
+            f"</div></div>"
+        )
+        sent = send_email_sync(
             user.email,
-            f"{cfg.APP_NAME} - Password Reset Request",
-            f"Reset your password using this single-use link (expires in {cfg.PASSWORD_RESET_EXPIRE_MINUTES} minutes):\n\n{reset_url}\n\nIf you did not request this, ignore this email.",
+            f"{cfg.APP_NAME} — Password Reset Request",
+            plain_body,
+            html_body=html_body,
         )
         record_audit_log(
             db,
@@ -875,7 +972,7 @@ def request_password_reset_link(
             ip_address=ip,
         )
         db.commit()
-        if _is_dev_hint_enabled():
+        if _is_dev_hint_enabled() and not sent:
             dev_token = raw_token
 
     return PasswordResetLinkResponse(
@@ -904,6 +1001,7 @@ def confirm_password_reset_link(
     user = db.get(User, rec.user_id)
     if user is None or not user.is_active:
         raise HTTPException(status_code=400, detail="Invalid or expired password reset link.")
+    rate_limiter.check(f"pwreset_confirm_email:{user.email}", max_requests=10, window_seconds=300)
 
     rec.consumed_at = now
     user.password_hash = hash_password(payload.new_password)
@@ -1051,17 +1149,28 @@ def request_contact_change(
         expires_at=now + timedelta(minutes=10),
     )
     db.add(req)
-    db.commit()
-    db.refresh(req)
+    db.flush()
 
+    sent_via_sms = False
     if payload.contact_type == "email":
         send_email_sync(
             new_val,
             f"{get_settings().APP_NAME} - Verify Your New Email",
             f"Your email change verification code is {code}. It expires in 10 minutes.",
         )
+    else:
+        try:
+            sent_via_sms = send_sms_otp(
+                new_val, code, expire_minutes=10, purpose_label="Phone Change"
+            )
+        except Exception:
+            db.rollback()
+            raise
 
-    dev_hint = code if _is_dev_hint_enabled() else None
+    db.commit()
+    db.refresh(req)
+
+    dev_hint = code if (_is_dev_hint_enabled() and not sent_via_sms) else None
     return ContactChangeCreateResponse(
         request_id=req.id,
         message=f"Verification code sent to your new {payload.contact_type}.",

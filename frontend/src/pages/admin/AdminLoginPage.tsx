@@ -156,6 +156,12 @@ export const AdminLoginPage: React.FC = () => {
                 <Button type="submit" className="w-full" size="lg" loading={loading}>
                   Sign In to Admin Portal
                 </Button>
+                <Link
+                  to="/login?mode=forgot"
+                  className="block w-full text-center text-xs font-medium text-muted hover:text-accent transition-colors pt-1"
+                >
+                  Forgot password?
+                </Link>
               </form>
             </>
           )}

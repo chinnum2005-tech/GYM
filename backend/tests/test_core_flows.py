@@ -3,21 +3,20 @@ import hmac
 import json
 from datetime import datetime, timedelta, timezone
 
-from tests.conftest import login_token
+from tests.conftest import login_token, register_and_verify
 
 
 def test_rbac_blocks_customer_and_staff_properly(client):
-    # Register a customer
-    r = client.post(
-        "/api/v1/auth/register",
-        json={
+    # Register and verify a customer
+    r = register_and_verify(
+        client,
+        {
             "full_name": "Aarav Sharma",
             "email": "aarav@example.com",
             "phone": "9876543210",
             "password": "Password@123",
         },
     )
-    assert r.status_code == 201
     cust_token = r.json()["access_token"]
 
     # Customer cannot access admin dashboard or admin plans API
@@ -75,9 +74,9 @@ def test_price_snapshot_preserved_and_coupons_validated(client):
     assert c_resp.status_code == 201, c_resp.text
 
     # Register customer & create registration using SAVE20 (1500 - 20% = 1200)
-    reg_user = client.post(
-        "/api/v1/auth/register",
-        json={
+    reg_user = register_and_verify(
+        client,
+        {
             "full_name": "Meera Nair",
             "email": "meera@example.com",
             "phone": "9876500001",
