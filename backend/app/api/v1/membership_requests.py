@@ -29,7 +29,6 @@ from app.models.enums import (
 )
 from app.schemas.requests import (
     ApprovePaymentRequest,
-    ConfirmRequestPaymentRequest,
     CustomerAccessStatusResponse,
     MarkUnderReviewRequest,
     MembershipRequestAssign,
@@ -558,27 +557,3 @@ def admin_record_offline_for_request(
     db.refresh(mreq)
     event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": mreq.status.value})
     return serialize_membership_request(mreq, db)
-
-
-@router.post("/admin/membership-requests/{request_id}/confirm-payment", response_model=MembershipRequestResponse)
-def admin_confirm_request_payment(
-    request_id: UUID,
-    payload: ConfirmRequestPaymentRequest,
-    request: Request,
-    actor: User = Depends(require_permission("confirm_payments")),
-    db: Session = Depends(get_db),
-):
-    mreq = db.get(MembershipRequest, request_id)
-    if mreq is None:
-        raise HTTPException(status_code=404, detail="Payment request not found.")
-    updated, _membership, _payment = approve_request_payment_and_activate(
-        db,
-        req=mreq,
-        actor=actor,
-        payment_reference=payload.offline_reference,
-        payment_method=payload.payment_method or PaymentMethod.UPI_QR,
-        admin_notes=payload.internal_notes,
-        verified_in_bank=payload.verified_in_bank,
-        ip_address=client_ip(request),
-    )
-    return serialize_membership_request(updated, db)

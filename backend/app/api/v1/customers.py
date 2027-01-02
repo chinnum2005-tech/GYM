@@ -40,7 +40,6 @@ from app.models.enums import (
 from app.schemas.commerce import MembershipHistoryItem, MembershipResponse, PaymentResponse, RegistrationResponse
 from app.schemas.common import MessageResponse
 from app.schemas.customer import (
-    CompleteProfileRequest,
     CustomerProfileResponse,
     CustomerProfileUpdate,
     DeleteAccountRequest,
@@ -199,28 +198,6 @@ def update_my_profile(
     ):
         profile.profile_completed = True
 
-    db.commit()
-    db.refresh(profile)
-    return _serialize_customer_profile(user, profile)
-
-
-@router.post("/me/complete-profile", response_model=CustomerProfileResponse)
-def complete_my_profile(
-    payload: CompleteProfileRequest,
-    user: User = Depends(require_customer),
-    db: Session = Depends(get_db),
-):
-    profile = user.customer_profile
-    if profile is None:
-        raise HTTPException(status_code=404, detail="Customer profile not found.")
-    profile.date_of_birth = payload.date_of_birth
-    profile.gender = payload.gender.strip()
-    profile.address = payload.address.strip()
-    profile.emergency_contact_name = payload.emergency_contact_name.strip()
-    profile.emergency_contact_phone = "".join(ch for ch in payload.emergency_contact_phone if ch.isdigit())
-    if payload.fitness_goal is not None:
-        profile.fitness_goal = payload.fitness_goal.strip()
-    profile.profile_completed = True
     db.commit()
     db.refresh(profile)
     return _serialize_customer_profile(user, profile)

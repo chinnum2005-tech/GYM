@@ -37,12 +37,6 @@ class LoginRequest(BaseModel):
     portal: str | None = Field(default=None, description="Optional: 'customer' or 'admin'")
 
 
-class PasswordResetConfirmRequest(BaseModel):
-    target: str = Field(..., min_length=5, max_length=255)
-    otp_code: str = Field(..., min_length=4, max_length=8)
-    new_password: str = Field(..., min_length=8, max_length=128)
-
-
 class RefreshRequest(BaseModel):
     refresh_token: str | None = None
 

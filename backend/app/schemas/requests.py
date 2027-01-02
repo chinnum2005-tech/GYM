@@ -160,14 +160,6 @@ class ApprovePaymentRequest(BaseModel):
     )
 
 
-class ConfirmRequestPaymentRequest(BaseModel):
-    payment_id: UUID | None = None
-    offline_reference: str | None = Field(default=None, max_length=150)
-    payment_method: PaymentMethod | None = None
-    internal_notes: str | None = Field(default=None, max_length=1000)
-    verified_in_bank: bool = True
-
-
 class RecordOfflineRequestPayment(BaseModel):
     payment_method: PaymentMethod
     offline_reference: str = Field(..., min_length=2, max_length=150)

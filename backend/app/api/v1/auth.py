@@ -61,7 +61,6 @@ from app.schemas.auth import (
     ContactChangeCreateResponse,
     LoginRequest,
     OtpSendResponse,
-    PasswordResetConfirmRequest,
     PasswordResetLinkConfirmRequest,
     PasswordResetLinkRequest,
     PasswordResetLinkResponse,
@@ -1025,48 +1024,6 @@ def confirm_password_reset_link(
         user.email,
         f"{get_settings().APP_NAME} - Your password was changed",
         "Your password was successfully reset and all previous sessions were signed out. If this wasn't you, contact support immediately.",
-    )
-    return MessageResponse(message="Password updated successfully. Please sign in.")
-
-
-@router.post("/reset-password", response_model=MessageResponse)
-def reset_password(
-    payload: PasswordResetConfirmRequest,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Legacy OTP-based reset hardened against enumeration and session persistence."""
-    ip = client_ip(request)
-    rate_limiter.check(f"reset:{ip}", max_requests=10, window_seconds=300)
-    verify_otp_code(db, payload.target, OtpPurpose.PASSWORD_RESET, payload.otp_code, ip_address=ip)
-
-    norm = _normalize_target(payload.target)
-    user = db.scalar(select(User).where(or_(User.email == norm, User.phone == norm)))
-    if user is None or not user.is_active:
-        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
-
-    now = utcnow()
-    user.password_hash = hash_password(payload.new_password)
-    user.password_changed_at = now
-    user.must_change_password = False
-    user.failed_login_attempts = 0
-    user.locked_until = None
-    _revoke_all_user_tokens(db, user)
-
-    record_audit_log(
-        db,
-        actor=user,
-        action="PASSWORD_RESET",
-        entity_type="User",
-        entity_id=user.id,
-        new_value={"method": "otp"},
-        ip_address=ip,
-    )
-    db.commit()
-    send_email_sync(
-        user.email,
-        f"{get_settings().APP_NAME} - Your password was changed",
-        "Your password was successfully reset and all active sessions were revoked.",
     )
     return MessageResponse(message="Password updated successfully. Please sign in.")
 
