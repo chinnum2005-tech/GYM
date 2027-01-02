@@ -21,10 +21,15 @@ class EventBroker:
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._subscribers)
+
     def publish(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        # The stream is public, so only the event name leaves the server. Callers may pass
+        # context for readability; it is deliberately dropped (no ids, names or titles).
         message = {
             "type": event_type,
-            "payload": payload or {},
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         if not self._subscribers:

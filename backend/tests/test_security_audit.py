@@ -213,12 +213,12 @@ def test_jwt_validation_missing_tampered_alg_none_iss_aud_expired(client, db_ses
 
 def test_refresh_token_rotation_reuse_detection_and_logout(client, db_session):
     reg = _register_customer(client, "Refresh User", "ref@test.com", "9844444444")
-    rt1 = reg["refresh_token"]
+    rt1 = client.cookies.get("refresh_token")
 
     # Rotate rt1 -> rt2
     r_rot = client.post("/api/v1/auth/refresh", json={"refresh_token": rt1})
     assert r_rot.status_code == 200
-    rt2 = r_rot.json()["refresh_token"]
+    rt2 = r_rot.cookies.get("refresh_token")
     at2 = r_rot.json()["access_token"]
     assert rt2 != rt1
 
@@ -237,7 +237,7 @@ def test_refresh_token_rotation_reuse_detection_and_logout(client, db_session):
     # Logout invalidates server-side session
     login_r = client.post("/api/v1/auth/login", json={"identifier": "ref@test.com", "password": "StrongPass@123"})
     assert login_r.status_code == 200
-    rt3 = login_r.json()["refresh_token"]
+    rt3 = login_r.cookies.get("refresh_token")
     assert client.post("/api/v1/auth/logout", json={"refresh_token": rt3}).status_code == 200
     assert client.post("/api/v1/auth/refresh", json={"refresh_token": rt3}).status_code == 401
 
@@ -266,7 +266,7 @@ def test_logout_all_and_active_sessions_management(client):
 def test_password_reset_link_single_use_expiry_and_session_invalidation(client, db_session):
     reg = _register_customer(client, "Reset User", "resetme@test.com", "9866666666", "OldPass@123")
     old_access = reg["access_token"]
-    old_refresh = reg["refresh_token"]
+    old_refresh = client.cookies.get("refresh_token")
 
     # Request reset for unknown email -> identical generic 200 (no enumeration)
     r_unk = client.post("/api/v1/auth/password-reset/request", json={"email": "nobody@test.com"})

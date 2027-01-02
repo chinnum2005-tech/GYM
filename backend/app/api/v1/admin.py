@@ -7,7 +7,7 @@ from io import StringIO
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.v1.customers import serialize_membership, serialize_payment
@@ -37,6 +37,7 @@ from app.models.entities import (
     MembershipHistory,
     MembershipPlan,
     MembershipRequest,
+    PasswordResetToken,
     Payment,
     Permission,
     RefreshToken,
@@ -126,6 +127,10 @@ def _csv_safe(value: object) -> str:
     return s
 
 
+def _can_see_payments(db: Session, actor: User) -> bool:
+    return bool({"view_payments", "confirm_payments"} & set(get_user_permissions(db, actor)))
+
+
 def _serialize_coupon(c: Coupon) -> CouponResponse:
     return CouponResponse(
         id=c.id,
@@ -191,7 +196,7 @@ def _serialize_customer_row(u: User, db: Session) -> dict:
 # ---------------------------------------------------------------------------
 @router.get("/dashboard")
 def get_dashboard(
-    _actor: User = Depends(require_permission("view_dashboard")),
+    actor: User = Depends(require_permission("view_dashboard")),
     db: Session = Depends(get_db),
 ):
     sync_expired_memberships(db)
@@ -360,7 +365,9 @@ def get_dashboard(
                 for k in months
             ],
         },
-        "recent_payments": [serialize_payment(p).model_dump(mode="json") for p in recent_payments],
+        "recent_payments": [serialize_payment(p).model_dump(mode="json") for p in recent_payments]
+        if _can_see_payments(db, actor)
+        else [],
     }
 
 
@@ -419,7 +426,7 @@ def list_customers(
 @router.get("/customers/{customer_id}")
 def get_customer_detail(
     customer_id: UUID,
-    _actor: User = Depends(require_permission("view_customers")),
+    actor: User = Depends(require_permission("view_customers")),
     db: Session = Depends(get_db),
 ):
     u = db.get(User, customer_id)
@@ -437,7 +444,9 @@ def get_customer_detail(
     return {
         "customer": _serialize_customer_row(u, db),
         "memberships": [serialize_membership(m, include_history=True).model_dump(mode="json") for m in memberships],
-        "payments": [serialize_payment(p).model_dump(mode="json") for p in payments],
+        "payments": [serialize_payment(p).model_dump(mode="json") for p in payments]
+        if _can_see_payments(db, actor)
+        else [],
         "registrations": [RegistrationResponse.model_validate(r, from_attributes=True).model_dump(mode="json") for r in registrations],
     }
 
@@ -453,13 +462,24 @@ def update_customer(
     u = db.get(User, customer_id)
     if u is None or u.role != UserRole.CUSTOMER:
         raise HTTPException(status_code=404, detail="Customer not found.")
-    p = u.customer_profile
-    if p is None:
-        p = CustomerProfile(user_id=u.id, full_name=u.email)
-        db.add(p)
-
     prev = _serialize_customer_row(u, db)
     data = payload.model_dump(exclude_unset=True)
+    # Email and phone are sign-in and password-recovery identities: changing them hands
+    # over the account, so only the owner may do it on a member's behalf.
+    new_identity_email = (data.get("email") or "").lower().strip()
+    new_identity_phone = "".join(ch for ch in (data.get("phone") or "") if ch.isdigit())
+    identity_changed = (new_identity_email and new_identity_email != u.email) or (
+        new_identity_phone and new_identity_phone != u.phone
+    )
+    if identity_changed:
+        if actor.role != UserRole.OWNER:
+            raise HTTPException(status_code=403, detail="Only the owner can change a member's email or mobile number.")
+        _revoke_all_user_sessions(db, u.id)
+        db.execute(
+            update(PasswordResetToken)
+            .where(PasswordResetToken.user_id == u.id, PasswordResetToken.consumed_at.is_(None))
+            .values(consumed_at=utcnow())
+        )
     if "email" in data and data["email"]:
         new_email = data["email"].lower().strip()
         if new_email != u.email:
@@ -478,6 +498,11 @@ def update_customer(
         u.is_active = data["is_active"]
         if not data["is_active"]:
             _revoke_all_user_sessions(db, u.id)
+    # Created only after every check has passed.
+    p = u.customer_profile
+    if p is None:
+        p = CustomerProfile(user_id=u.id, full_name=u.email)
+        db.add(p)
     for field in ("full_name", "date_of_birth", "gender", "address", "emergency_contact_name", "emergency_contact_phone", "fitness_goal"):
         if field in data:
             setattr(p, field, data[field])
@@ -531,10 +556,12 @@ def admin_create_plan(
     plan = MembershipPlan(
         name=payload.name.strip(),
         slug=slug,
+        category=(payload.category or "GENERAL").strip().upper(),
         description=payload.description.strip(),
         duration_days=payload.duration_days,
         original_price=money(payload.original_price),
         offer_price=money(payload.offer_price) if payload.offer_price is not None else None,
+        admission_fee=money(payload.admission_fee),
         facilities=payload.facilities,
         is_featured=payload.is_featured,
         is_active=payload.is_active,
@@ -550,9 +577,11 @@ def admin_create_plan(
         entity_id=plan.id,
         new_value={
             "name": plan.name,
+            "category": plan.category,
             "duration_days": plan.duration_days,
             "original_price": str(plan.original_price),
             "offer_price": str(plan.offer_price) if plan.offer_price is not None else None,
+            "admission_fee": str(plan.admission_fee),
         },
         ip_address=client_ip(request),
     )
@@ -576,9 +605,11 @@ def admin_update_plan(
 
     prev = {
         "name": plan.name,
+        "category": plan.category,
         "duration_days": plan.duration_days,
         "original_price": str(plan.original_price),
         "offer_price": str(plan.offer_price) if plan.offer_price is not None else None,
+        "admission_fee": str(plan.admission_fee),
         "is_active": plan.is_active,
         "is_archived": plan.is_archived,
     }
@@ -588,8 +619,10 @@ def admin_update_plan(
     if clear_offer:
         plan.offer_price = None
     for k, v in data.items():
-        if k in ("original_price", "offer_price") and v is not None:
+        if k in ("original_price", "offer_price", "admission_fee") and v is not None:
             setattr(plan, k, money(v))
+        elif k == "category" and isinstance(v, str):
+            setattr(plan, k, v.strip().upper())
         elif k == "name" and isinstance(v, str):
             setattr(plan, k, v.strip())
         elif v is not None or k == "offer_price":
@@ -607,9 +640,11 @@ def admin_update_plan(
         previous_value=prev,
         new_value={
             "name": plan.name,
+            "category": plan.category,
             "duration_days": plan.duration_days,
             "original_price": str(plan.original_price),
             "offer_price": str(plan.offer_price) if plan.offer_price is not None else None,
+            "admission_fee": str(plan.admission_fee),
             "is_active": plan.is_active,
             "is_archived": plan.is_archived,
         },
@@ -737,6 +772,8 @@ def admin_update_coupon(
         coupon.applicable_plan_ids = [str(pid) for pid in data["applicable_plan_ids"]]
         del data["applicable_plan_ids"]
     for k, v in data.items():
+        if v is None and k not in ("description", "max_usage_limit"):
+            continue
         if k in ("discount_value", "min_purchase_amount") and v is not None:
             setattr(coupon, k, money(v))
         else:
@@ -933,6 +970,16 @@ def _change_membership_status(
     m = db.get(Membership, membership_id)
     if m is None:
         raise HTTPException(status_code=404, detail="Membership not found.")
+    allowed_from = {
+        MembershipStatus.SUSPENDED: {MembershipStatus.ACTIVE},
+        MembershipStatus.ACTIVE: {MembershipStatus.SUSPENDED},
+        MembershipStatus.CANCELLED: {MembershipStatus.ACTIVE, MembershipStatus.SUSPENDED, MembershipStatus.PENDING},
+    }
+    if m.status not in allowed_from.get(target_status, set()):
+        raise HTTPException(
+            status_code=400,
+            detail=f"A {m.status.value} membership cannot be changed to {target_status.value}.",
+        )
     prev = m.status.value
     m.status = target_status
     if target_status == MembershipStatus.SUSPENDED:
@@ -1764,7 +1811,7 @@ async def admin_upload_upi_qr(
     file: UploadFile = File(...),
     upi_id: str | None = Form(default=None),
     upi_payee_name: str | None = Form(default=None),
-    actor: User = Depends(require_permission("manage_gym_settings")),
+    actor: User = Depends(require_owner),
     db: Session = Depends(get_db),
 ):
     rel_path, _mime = await save_validated_image(file, "qr")
@@ -1816,6 +1863,10 @@ def admin_get_upi_qr_image(
     )
 
 
+def _audit_value(value):
+    return getattr(value, "value", value)
+
+
 @router.put("/settings", response_model=GymSettingsPublic)
 def admin_update_settings(
     payload: GymSettingsUpdate,
@@ -1825,7 +1876,21 @@ def admin_update_settings(
 ):
     gs = get_or_create_settings(db)
     data = payload.model_dump(exclude_unset=True)
-    prev = {"gym_name": gs.gym_name, "renewal_policy": gs.renewal_policy.value, "tax_rate": str(gs.tax_rate)}
+    if actor.role != UserRole.OWNER:
+        # Where members send money is owner-only. Unchanged values (the form posts them all) pass.
+        current = {
+            "upi_id": gs.upi_id,
+            "upi_payee_name": gs.upi_payee_name or gs.gym_name,
+            "upi_instructions": gs.upi_instructions,
+        }
+        for key, value in current.items():
+            if key in data:
+                if (data[key] or "").strip() != (value or "").strip():
+                    raise HTTPException(status_code=403, detail="Only the owner can change UPI payment details.")
+                del data[key]
+    nullable = {"logo_url", "website_url", "google_maps_embed_url", "upi_id", "upi_payee_name"}
+    data = {k: v for k, v in data.items() if v is not None or k in nullable}
+    prev = {k: _audit_value(getattr(gs, k)) for k in data}
     for k, v in data.items():
         if k == "tax_rate" and v is not None:
             setattr(gs, k, money(v))
@@ -1839,7 +1904,7 @@ def admin_update_settings(
         entity_type="GymSettings",
         entity_id=gs.id,
         previous_value=prev,
-        new_value={"gym_name": gs.gym_name, "renewal_policy": gs.renewal_policy.value, "tax_rate": str(gs.tax_rate)},
+        new_value={k: _audit_value(getattr(gs, k)) for k in data},
         ip_address=client_ip(request),
     )
     db.commit()

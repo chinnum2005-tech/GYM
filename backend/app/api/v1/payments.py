@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.customers import serialize_payment
 from app.core.database import get_db
-from app.core.security import get_current_user, require_customer
+from app.core.security import get_current_user, require_any_permission, require_customer
 from app.models.entities import Payment, Registration, User
 from app.models.enums import PaymentMethod, RegistrationStatus, UserRole
 from app.schemas.commerce import OfflinePaymentRequest, PaymentResponse
@@ -62,7 +62,7 @@ def offline_request(
         payment_method=payload.payment_method,
         notes=payload.notes,
     )
-    return serialize_payment(payment, instructions=instructions)
+    return serialize_payment(payment, instructions=instructions, for_member=True)
 
 
 @router.get("/payments/history", response_model=list[PaymentResponse])
@@ -81,7 +81,7 @@ def payment_history(user: User = Depends(require_customer), db: Session = Depend
                 instr = gs.cash_instructions
             elif p.payment_method in (PaymentMethod.UPI_AT_GYM, PaymentMethod.UPI_QR):
                 instr = gs.upi_instructions
-        results.append(serialize_payment(p, instructions=instr))
+        results.append(serialize_payment(p, instructions=instr, for_member=True))
     return results
 
 
@@ -96,7 +96,8 @@ def get_payment(
         raise HTTPException(status_code=404, detail="Payment not found.")
     if user.role == UserRole.CUSTOMER and payment.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied.")
-    return serialize_payment(payment)
+    require_any_permission(db, user, "view_payments", "confirm_payments")
+    return serialize_payment(payment, for_member=user.role == UserRole.CUSTOMER)
 
 
 @router.get("/payments/{payment_id}/receipt.pdf")
@@ -110,6 +111,7 @@ def download_receipt_pdf(
         raise HTTPException(status_code=404, detail="Payment not found.")
     if user.role == UserRole.CUSTOMER and payment.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied.")
+    require_any_permission(db, user, "view_payments", "confirm_payments")
 
     reg = db.get(Registration, payment.registration_id) if payment.registration_id else None
     if reg is None and payment.membership_request_id:

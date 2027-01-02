@@ -1,5 +1,6 @@
 import logging
 import smtplib
+import ssl
 from email.message import EmailMessage
 from typing import Any
 from uuid import UUID
@@ -37,15 +38,17 @@ def send_email_sync(
             msg.add_alternative(html_body, subtype="html")
 
         port = int(cfg.SMTP_PORT)
+        # smtplib does not verify server certificates unless given a context.
+        tls = ssl.create_default_context()
         if port == 465:
-            with smtplib.SMTP_SSL(cfg.SMTP_HOST.strip(), port, timeout=15) as server:
+            with smtplib.SMTP_SSL(cfg.SMTP_HOST.strip(), port, timeout=15, context=tls) as server:
                 if cfg.smtp_username and cfg.smtp_password:
                     server.login(cfg.smtp_username, cfg.smtp_password)
                 server.send_message(msg)
         else:
             with smtplib.SMTP(cfg.SMTP_HOST.strip(), port, timeout=15) as server:
                 if cfg.SMTP_USE_TLS:
-                    server.starttls()
+                    server.starttls(context=tls)
                 if cfg.smtp_username and cfg.smtp_password:
                     server.login(cfg.smtp_username, cfg.smtp_password)
                 server.send_message(msg)

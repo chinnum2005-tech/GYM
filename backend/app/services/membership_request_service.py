@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.events import event_broker
-from app.core.security import utcnow
+from app.core.security import get_user_permissions, utcnow
 from app.models.entities import (
     Coupon,
     CouponRedemption,
@@ -45,6 +45,7 @@ from app.schemas.requests import (
 )
 from app.services.audit import record_audit_log
 from app.services.membership_service import generate_code, generate_qr_token
+from app.services.payment_service import ensure_reference_unused
 from app.services.notification_service import create_notification
 from app.services.pricing import ensure_utc, get_or_create_settings, money
 
@@ -62,11 +63,15 @@ def _user_display_name(u: User | None) -> str | None:
 def _lock_request(db: Session, request_id: UUID) -> MembershipRequest | None:
     stmt = select(MembershipRequest).where(MembershipRequest.id == request_id)
     if db.bind and db.bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
+        # populate_existing: without it the session keeps the pre-lock copy and misses
+        # whatever the transaction we waited for has just committed.
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     return db.scalar(stmt)
 
 
-def serialize_membership_request(req: MembershipRequest, db: Session | None = None) -> MembershipRequestResponse:
+def serialize_membership_request(
+    req: MembershipRequest, db: Session | None = None, *, for_member: bool = False
+) -> MembershipRequestResponse:
     cust = req.customer
     cust_name = (
         cust.customer_profile.full_name
@@ -108,6 +113,7 @@ def serialize_membership_request(req: MembershipRequest, db: Session | None = No
         plan_name_snapshot=req.plan_name_snapshot,
         duration_days_snapshot=req.duration_days_snapshot,
         plan_price_snapshot=money(req.plan_price_snapshot),
+        admission_fee_snapshot=money(getattr(req, "admission_fee_snapshot", Decimal("0.00"))),
         discount_snapshot=money(req.discount_snapshot),
         tax_rate_snapshot=money(req.tax_rate_snapshot),
         tax_amount_snapshot=money(req.tax_amount_snapshot),
@@ -130,7 +136,7 @@ def serialize_membership_request(req: MembershipRequest, db: Session | None = No
         has_screenshot=bool(req.screenshot_path),
         proof_submitted_at=req.proof_submitted_at,
         proof_notes=req.proof_notes,
-        admin_notes=req.admin_notes,
+        admin_notes=None if for_member else req.admin_notes,
         approved_by_name=_user_display_name(req.approved_by),
         approved_at=req.approved_at,
         payments=payments,
@@ -153,7 +159,10 @@ def _notify_admins(
             User.is_active.is_(True),
         )
     ).all()
+    payment_perms = {"view_membership_requests", "view_payments", "confirm_payments"}
     for admin in admins:
+        if admin.role != UserRole.OWNER and not payment_perms & set(get_user_permissions(db, admin)):
+            continue
         create_notification(
             db,
             user_id=admin.id,
@@ -173,6 +182,24 @@ def send_upi_qr_for_request(
     send_email: bool = True,
     ip_address: str | None = None,
 ) -> MembershipRequest:
+    req = _lock_request(db, req.id) or req
+    if req.status == MembershipRequestStatus.REJECTED:
+        other_open = db.scalar(
+            select(MembershipRequest.id).where(
+                MembershipRequest.customer_id == req.customer_id,
+                MembershipRequest.id != req.id,
+                MembershipRequest.status.in_(
+                    [
+                        MembershipRequestStatus.REQUESTED,
+                        MembershipRequestStatus.QR_SENT,
+                        MembershipRequestStatus.PAYMENT_SUBMITTED,
+                        MembershipRequestStatus.UNDER_REVIEW,
+                    ]
+                ),
+            )
+        )
+        if other_open:
+            raise HTTPException(status_code=409, detail="This member already has another open payment request.")
     if req.status not in (
         MembershipRequestStatus.REQUESTED,
         MembershipRequestStatus.QR_SENT,
@@ -252,6 +279,7 @@ def submit_payment_proof(
     """Member submits screenshot and/or UTR reference. NEVER activates membership!"""
     if req.customer_id != customer.id:
         raise HTTPException(status_code=403, detail="Access denied.")
+    req = _lock_request(db, req.id) or req
 
     if req.status not in (
         MembershipRequestStatus.QR_SENT,
@@ -365,6 +393,7 @@ def mark_request_under_review(
     admin_notes: str | None = None,
     ip_address: str | None = None,
 ) -> MembershipRequest:
+    req = _lock_request(db, req.id) or req
     if req.status != MembershipRequestStatus.PAYMENT_SUBMITTED:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -452,6 +481,7 @@ def approve_request_payment_and_activate(
         )
         .order_by(Payment.created_at.desc())
     )
+    ensure_reference_unused(db, final_ref, payment.id if payment else None)
     if payment is None:
         payment = Payment(
             receipt_number=generate_code("RCP"),
@@ -623,6 +653,7 @@ def reject_request_payment(
     admin_notes: str | None = None,
     ip_address: str | None = None,
 ) -> MembershipRequest:
+    req = _lock_request(db, req.id) or req
     if req.status in (MembershipRequestStatus.APPROVED, MembershipRequestStatus.CANCELLED):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

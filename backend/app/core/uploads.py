@@ -76,6 +76,16 @@ async def save_validated_image(upload: UploadFile, subdir: str) -> tuple[str, st
     return f"{subdir}/{filename}", mime
 
 
+def delete_stored_image(relative_path: str | None) -> None:
+    """Remove a just-saved upload that ended up not being referenced."""
+    if not relative_path:
+        return
+    base = UPLOAD_ROOT.resolve()
+    candidate = (base / relative_path).resolve()
+    if candidate.is_relative_to(base):
+        candidate.unlink(missing_ok=True)
+
+
 def read_stored_image(relative_path: str | None) -> tuple[bytes, str]:
     """Read a previously stored image safely with strict path containment."""
     if not relative_path:

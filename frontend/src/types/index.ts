@@ -67,11 +67,14 @@ export interface Plan {
   id: string
   name: string
   slug: string
+  category: string
   description: string
   duration_days: number
   original_price: string | number
   offer_price: string | number | null
   effective_price: string | number
+  admission_fee: string | number
+  total_with_admission: string | number
   discount_amount: string | number
   discount_percentage: number
   facilities: string[]
@@ -86,9 +89,11 @@ export interface Plan {
 export interface PricingQuote {
   plan_id: string
   plan_name: string
+  plan_category: string
   duration_days: number
   original_price: string | number
   base_price: string | number
+  admission_fee: string | number
   plan_discount: string | number
   coupon_discount: string | number
   total_discount: string | number
@@ -370,6 +375,7 @@ export interface MembershipRequest {
   plan_name_snapshot: string
   duration_days_snapshot: number
   plan_price_snapshot: string | number
+  admission_fee_snapshot: string | number
   discount_snapshot: string | number
   tax_rate_snapshot: string | number
   tax_amount_snapshot: string | number

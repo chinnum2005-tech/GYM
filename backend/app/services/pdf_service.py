@@ -1,4 +1,5 @@
 from io import BytesIO
+from pathlib import Path
 from typing import Iterable
 
 import qrcode
@@ -10,11 +11,20 @@ from reportlab.pdfgen import canvas
 
 from app.models.entities import GymSettings, Membership, Payment, Registration
 
+LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "md-fitness-mark.png"
+
 DARK_BG = colors.HexColor("#101114")
 CARD_BG = colors.HexColor("#191B20")
 ACCENT = colors.HexColor("#C6FF3D")
 MUTED = colors.HexColor("#8E929B")
 LIGHT_LINE = colors.HexColor("#E5E7EB")
+
+
+def _draw_logo(c: canvas.Canvas, x: float, y: float, size: float) -> bool:
+    if LOGO_PATH.is_file():
+        c.drawImage(str(LOGO_PATH), x, y, width=size, height=size, mask="auto", preserveAspectRatio=True)
+        return True
+    return False
 
 
 def generate_receipt_pdf(
@@ -33,13 +43,16 @@ def generate_receipt_pdf(
     c.setFillColor(ACCENT)
     c.rect(0, h - 109, w, 4, stroke=0, fill=1)
 
+    has_logo = _draw_logo(c, 42, h - 84, 58)
+    tx = 110 if has_logo else 42
+
     c.setFillColor(colors.white)
     c.setFont("Helvetica-Bold", 22)
-    c.drawString(42, h - 50, gym.gym_name.upper())
+    c.drawString(tx, h - 50, gym.gym_name.upper())
     c.setFont("Helvetica", 9.5)
     c.setFillColor(MUTED)
-    c.drawString(42, h - 68, f"{gym.address}, {gym.city}")
-    c.drawString(42, h - 82, f"{gym.phone}  |  {gym.email}")
+    c.drawString(tx, h - 68, f"{gym.address}, {gym.city}")
+    c.drawString(tx, h - 82, f"{gym.phone}  |  {gym.email}")
 
     c.setFillColor(ACCENT)
     c.setFont("Helvetica-Bold", 11)
@@ -144,12 +157,15 @@ def generate_membership_card_pdf(
     c.setFillColor(ACCENT)
     c.rect(0, card_h - 4, card_w, 4, stroke=0, fill=1)
 
+    has_logo = _draw_logo(c, 14, card_h - 36, 28)
+    tx = 48 if has_logo else 14
+
     c.setFillColor(colors.white)
     c.setFont("Helvetica-Bold", 11)
-    c.drawString(14, card_h - 20, gym.gym_name.upper())
+    c.drawString(tx, card_h - 20, gym.gym_name.upper())
     c.setFillColor(ACCENT)
     c.setFont("Helvetica-Bold", 7)
-    c.drawString(14, card_h - 30, "DIGITAL MEMBERSHIP CARD")
+    c.drawString(tx, card_h - 30, "DIGITAL MEMBERSHIP CARD")
 
     c.setFillColor(colors.white)
     c.setFont("Helvetica-Bold", 14)
@@ -217,12 +233,15 @@ def generate_revenue_report_pdf(
     c.setFillColor(ACCENT)
     c.rect(0, h - 84, w, 4, stroke=0, fill=1)
 
+    has_logo = _draw_logo(c, 40, h - 64, 48)
+    tx = 98 if has_logo else 40
+
     c.setFillColor(colors.white)
     c.setFont("Helvetica-Bold", 18)
-    c.drawString(40, h - 42, f"{gym.gym_name} — {title}")
+    c.drawString(tx, h - 42, f"{gym.gym_name} — {title}")
     c.setFillColor(MUTED)
     c.setFont("Helvetica", 9.5)
-    c.drawString(40, h - 60, date_range_label)
+    c.drawString(tx, h - 60, date_range_label)
 
     y = h - 115
     c.setFillColor(colors.HexColor("#111827"))

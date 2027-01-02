@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gym_pass}
       POSTGRES_DB: ${POSTGRES_DB:-gym_db}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -26,8 +26,12 @@ services:
       - ./backend/.env
     environment:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-gym_user}:${POSTGRES_PASSWORD:-gym_pass}@db:5432/${POSTGRES_DB:-gym_db}
+      # nginx in the frontend container is the one trusted proxy
+      TRUSTED_PROXY_COUNT: "1"
+    volumes:
+      - uploads:/app/uploads
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
   frontend:
     build: ./frontend
@@ -39,3 +43,4 @@ services:
 
 volumes:
   pg_data:
+  uploads:

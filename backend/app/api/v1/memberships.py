@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_any_permission
 from app.models.entities import Membership, User
 from app.models.enums import MembershipStatus, UserRole
 from app.schemas.commerce import PublicMembershipVerification
@@ -58,6 +58,8 @@ def download_membership_card_pdf(
             status_code=403,
             detail="Digital membership card is only available while your membership is ACTIVE.",
         )
+
+    require_any_permission(db, user, "manage_memberships", "view_customers")
 
     gs = get_or_create_settings(db)
     member_name = m.user.customer_profile.full_name if (m.user and m.user.customer_profile) else m.user.email

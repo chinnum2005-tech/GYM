@@ -23,7 +23,8 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "MD Fitness"
-    ENVIRONMENT: str = "development"
+    # Secure by default: an unset ENVIRONMENT gets production rules, never development shortcuts.
+    ENVIRONMENT: str = "production"
     DEBUG: bool = False
     ENABLE_API_DOCS: bool = True
     API_V1_PREFIX: str = "/api/v1"
@@ -51,6 +52,10 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+psycopg2://gym_user:gym_pass@localhost:5432/gym_db"
     REDIS_URL: str = ""
     DISTRIBUTED_RATE_LIMITING: bool = True
+    # Number of reverse proxies in front of the API that append to X-Forwarded-For (0 = ignore header).
+    TRUSTED_PROXY_COUNT: int = 0
+    MAX_REQUEST_BODY_BYTES: int = 6 * 1024 * 1024
+    MAX_EVENT_SUBSCRIBERS: int = 500
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
@@ -109,10 +114,12 @@ class Settings(BaseSettings):
     SEED_STAFF_EMAIL: str = "staff@mdfitness.gym"
     SEED_STAFF_PHONE: str = "9000000002"
     SEED_STAFF_PASSWORD: str = "ChangeMe@Staff123!"
+    # Production creates the sample staff account only when explicitly requested.
+    SEED_CREATE_STAFF: bool = False
 
     @model_validator(mode="after")
     def enforce_production_security(self) -> "Settings":
-        if self.ENVIRONMENT.lower() == "production":
+        if self.is_production:
             if (
                 not self.SECRET_KEY
                 or self.SECRET_KEY == INSECURE_DEFAULT_SECRET
@@ -122,6 +129,9 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production requires a strong SECRET_KEY (>= 32 chars, not a default value)."
                 )
+            hmac_secret = self.OTP_HMAC_SECRET.strip()
+            if hmac_secret and ("CHANGE_ME" in hmac_secret or len(hmac_secret) < 32):
+                raise ValueError("OTP_HMAC_SECRET must be a random value of >= 32 chars when set.")
             if self.OTP_DEV_LOG_ONLY:
                 raise ValueError("OTP_DEV_LOG_ONLY must be false in production.")
             if not self.COOKIE_SECURE:
@@ -166,6 +176,11 @@ class Settings(BaseSettings):
                     if not ((self.TWILIO_FROM_NUMBER or "").strip() or (self.SMS_SENDER_ID or "").strip()):
                         raise ValueError("TWILIO_FROM_NUMBER (or SMS_SENDER_ID) is required when SMS_PROVIDER='twilio'.")
         return self
+
+    @property
+    def is_production(self) -> bool:
+        """Anything that is not an explicit local environment is held to production rules."""
+        return self.ENVIRONMENT.strip().lower() not in {"development", "dev", "testing", "test"}
 
     @property
     def app_base_url(self) -> str:

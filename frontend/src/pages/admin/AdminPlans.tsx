@@ -5,16 +5,19 @@ import { api, extractErrorMessage } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
 import { formatINR } from '../../lib/format'
-import { Button, Card, Input, LoadingScreen, Modal, StatusBadge, Textarea } from '../../components/ui'
+import { Button, Card, Input, LoadingScreen, Modal, Select, StatusBadge, Textarea } from '../../components/ui'
+import { getCategoryLabel, PLAN_CATEGORY_OPTIONS } from '../../lib/planCategories'
 import type { Plan } from '../../types'
 
 interface PlanForm {
   id?: string
   name: string
+  category: string
   description: string
   duration_days: string
   original_price: string
   offer_price: string
+  admission_fee: string
   facilities_text: string
   is_featured: boolean
   is_active: boolean
@@ -23,11 +26,13 @@ interface PlanForm {
 
 const emptyForm: PlanForm = {
   name: '',
+  category: 'STRENGTH',
   description: '',
   duration_days: '30',
   original_price: '',
   offer_price: '',
-  facilities_text: 'Full gym floor access\nCardio zone\nLocker rooms & showers',
+  admission_fee: '500',
+  facilities_text: 'Full strength & free weights floor\nLocker rooms & showers',
   is_featured: false,
   is_active: true,
   sort_order: '0',
@@ -53,10 +58,12 @@ export const AdminPlans: React.FC = () => {
         .filter(Boolean)
       const payload = {
         name: f.name,
+        category: f.category,
         description: f.description,
         duration_days: Number(f.duration_days),
         original_price: Number(f.original_price),
         offer_price: f.offer_price.trim() ? Number(f.offer_price) : null,
+        admission_fee: f.admission_fee.trim() ? Number(f.admission_fee) : 0,
         clear_offer_price: !f.offer_price.trim(),
         facilities,
         is_featured: f.is_featured,
@@ -90,10 +97,12 @@ export const AdminPlans: React.FC = () => {
     setForm({
       id: p.id,
       name: p.name,
+      category: p.category || 'GENERAL',
       description: p.description,
       duration_days: String(p.duration_days),
       original_price: String(p.original_price),
       offer_price: p.offer_price != null ? String(p.offer_price) : '',
+      admission_fee: String(p.admission_fee ?? '0'),
       facilities_text: (p.facilities || []).join('\n'),
       is_featured: p.is_featured,
       is_active: p.is_active,
@@ -133,7 +142,9 @@ export const AdminPlans: React.FC = () => {
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h3 className="text-lg font-display font-bold text-white">{p.name}</h3>
-                    <p className="text-xs text-muted">{p.duration_days} Days</p>
+                    <p className="text-xs text-muted">
+                      {getCategoryLabel(p.category)} • {p.duration_days} Days
+                    </p>
                   </div>
                   <div className="flex flex-col items-end gap-1">
                     <StatusBadge
@@ -161,6 +172,11 @@ export const AdminPlans: React.FC = () => {
                     </>
                   )}
                 </div>
+                <p className="text-[11px] text-muted mt-1 tabular-nums">
+                  {Number(p.admission_fee) > 0
+                    ? `+ ${formatINR(p.admission_fee)} admission fee • Total ${formatINR(p.total_with_admission)}`
+                    : 'No admission fee'}
+                </p>
 
                 <p className="text-xs text-muted mt-3 leading-relaxed">{p.description}</p>
                 <ul className="mt-4 space-y-1.5 text-xs text-white/85">
@@ -216,14 +232,27 @@ export const AdminPlans: React.FC = () => {
             saveMut.mutate(form)
           }}
         >
-          <Input label="Plan Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input label="Plan Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
+            <Select
+              label="Category"
+              value={form.category}
+              onChange={(e) => setForm({ ...form, category: e.target.value })}
+            >
+              {PLAN_CATEGORY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+          </div>
           <Textarea
             label="Description"
             rows={2}
             value={form.description}
             onChange={(e) => setForm({ ...form, description: e.target.value })}
           />
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <Input
               label="Duration (Days)"
               type="number"
@@ -233,13 +262,21 @@ export const AdminPlans: React.FC = () => {
               required
             />
             <Input
-              label="Original Price (₹)"
+              label="Plan Price (₹)"
               type="number"
               min={0}
               step="0.01"
               value={form.original_price}
               onChange={(e) => setForm({ ...form, original_price: e.target.value })}
               required
+            />
+            <Input
+              label="Admission Fee (₹)"
+              type="number"
+              min={0}
+              step="0.01"
+              value={form.admission_fee}
+              onChange={(e) => setForm({ ...form, admission_fee: e.target.value })}
             />
             <Input
               label="Offer Price (₹)"

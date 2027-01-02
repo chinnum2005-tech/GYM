@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Dumps hold member data: keep them readable by this user only.
+umask 077
 
 # Automated PostgreSQL backup script for Apex Iron Gym
 # Usage: DATABASE_URL="postgresql://..." ./scripts/backup_postgres.sh
@@ -19,7 +21,11 @@ PG_URL="${DATABASE_URL/+psycopg2/}"
 
 mkdir -p "$BACKUP_DIR"
 echo "[backup] Dumping database to ${OUT_FILE}..."
-pg_dump "$PG_URL" --no-owner --no-acl | gzip > "$OUT_FILE"
+# Write to a temporary name so a failed dump is never mistaken for a backup.
+trap 'rm -f "${OUT_FILE}.part"' EXIT
+pg_dump "$PG_URL" --no-owner --no-acl | gzip > "${OUT_FILE}.part"
+gzip -t "${OUT_FILE}.part"
+mv "${OUT_FILE}.part" "$OUT_FILE"
 
 echo "[backup] Pruning backups older than ${RETENTION_DAYS} days..."
 find "$BACKUP_DIR" -name "apex_iron_*.sql.gz" -type f -mtime +"$RETENTION_DAYS" -delete

@@ -10,7 +10,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
+import jwt
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -90,13 +90,14 @@ def create_access_token(
     return token, int(expires_delta.total_seconds())
 
 
-def create_challenge_token(user_id: UUID, purpose: str, expire_minutes: int = 5) -> str:
+def create_challenge_token(user_id: UUID, purpose: str, expire_minutes: int = 5, token_version: int = 0) -> str:
     """Create a short-lived restricted JWT for 2FA verification or enrollment only."""
     cfg = get_settings()
     now_dt = utcnow()
     payload: dict[str, Any] = {
         "sub": str(user_id),
         "type": purpose,
+        "tv": int(token_version),
         "iss": cfg.JWT_ISSUER,
         "aud": cfg.JWT_AUDIENCE,
         "iat": int(now_dt.timestamp()),
@@ -122,9 +123,9 @@ def decode_challenge_token(token: str, allowed_purposes: tuple[str, ...]) -> dic
             algorithms=[ALGORITHM],
             issuer=cfg.JWT_ISSUER,
             audience=cfg.JWT_AUDIENCE,
-            options={"require_exp": True, "require_iat": True, "require_sub": True},
+            options={"require": ["exp", "iat", "sub"]},
         )
-    except JWTError as exc:
+    except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired verification challenge.",
@@ -153,9 +154,9 @@ def decode_access_token(token: str) -> dict[str, Any]:
             algorithms=[ALGORITHM],
             issuer=cfg.JWT_ISSUER,
             audience=cfg.JWT_AUDIENCE,
-            options={"require_exp": True, "require_iat": True, "require_sub": True},
+            options={"require": ["exp", "iat", "sub"]},
         )
-    except JWTError as exc:
+    except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired access token.",
@@ -299,6 +300,24 @@ def require_permission(permission_key: str):
         return user
 
     return _checker
+
+
+def requires_2fa_enrollment(user: User) -> bool:
+    """True when policy demands 2FA for this account and it has not been set up."""
+    cfg = get_settings()
+    if user.totp_enabled:
+        return False
+    return (user.role == UserRole.OWNER and cfg.ENFORCE_OWNER_2FA) or (
+        user.role == UserRole.STAFF and cfg.REQUIRE_STAFF_2FA
+    )
+
+
+def require_any_permission(db: Session, user: User, *permission_keys: str) -> None:
+    """Object-level check for routes shared by customers and admins (customers are checked by owner id)."""
+    if user.role in (UserRole.OWNER, UserRole.CUSTOMER):
+        return
+    if not set(get_user_permissions(db, user)).intersection(permission_keys):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied.")
 
 
 def get_active_membership(db: Session, user_id: UUID) -> Membership | None:

@@ -165,7 +165,7 @@ class ConfirmRequestPaymentRequest(BaseModel):
     offline_reference: str | None = Field(default=None, max_length=150)
     payment_method: PaymentMethod | None = None
     internal_notes: str | None = Field(default=None, max_length=1000)
-    verified_in_bank: bool = True
+    verified_in_bank: bool = False
 
 
 class RecordOfflineRequestPayment(BaseModel):
@@ -185,6 +185,7 @@ class MembershipRequestResponse(BaseModel):
     plan_name_snapshot: str
     duration_days_snapshot: int
     plan_price_snapshot: Decimal
+    admission_fee_snapshot: Decimal = Decimal("0.00")
     discount_snapshot: Decimal
     tax_rate_snapshot: Decimal
     tax_amount_snapshot: Decimal

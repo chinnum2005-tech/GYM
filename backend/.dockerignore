@@ -1,0 +1,13 @@
+# Keep secrets, local data and build noise out of the image
+.env
+.env.*
+!.env.example
+.venv/
+uploads/
+*.db
+*.sqlite*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backups/
+*.log
