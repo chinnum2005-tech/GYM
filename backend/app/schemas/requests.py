@@ -177,6 +177,7 @@ class MembershipRequestResponse(BaseModel):
     plan_name_snapshot: str
     duration_days_snapshot: int
     plan_price_snapshot: Decimal
+    admission_fee_snapshot: Decimal = Decimal("0.00")
     discount_snapshot: Decimal
     tax_rate_snapshot: Decimal
     tax_amount_snapshot: Decimal

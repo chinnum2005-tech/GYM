@@ -13,7 +13,17 @@ logger = logging.getLogger(__name__)
 def is_strict_distributed() -> bool:
     """In production with distributed rate limiting enabled, Redis is mandatory (fail-closed)."""
     cfg = get_settings()
-    return cfg.ENVIRONMENT.lower() == "production" and bool(cfg.DISTRIBUTED_RATE_LIMITING)
+    return cfg.is_production and bool(cfg.DISTRIBUTED_RATE_LIMITING)
+
+
+# Trim, count and record in one server-side step so parallel requests cannot all pass the check.
+_SLIDING_WINDOW_LUA = """
+redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, ARGV[1])
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return 1
+"""
 
 
 class SlidingWindowRateLimiter:
@@ -168,19 +178,21 @@ class SlidingWindowRateLimiter:
                 window_ms = int(window_seconds * 1000)
                 rkey = f"rl:win:{safe_key}"
                 member = f"{now_ms}:{time.perf_counter_ns()}"
-                pipe = rc.pipeline(transaction=True)
-                pipe.zremrangebyscore(rkey, 0, now_ms - window_ms)
-                pipe.zcard(rkey)
-                _, count = pipe.execute()
-                if int(count) >= max_requests:
+                allowed = rc.eval(
+                    _SLIDING_WINDOW_LUA,
+                    1,
+                    rkey,
+                    now_ms - window_ms,
+                    max_requests,
+                    now_ms,
+                    member,
+                    max(1, int(window_seconds) + 5),
+                )
+                if not int(allowed):
                     raise HTTPException(
                         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                         detail="Too many requests. Please try again shortly.",
                     )
-                pipe = rc.pipeline(transaction=True)
-                pipe.zadd(rkey, {member: now_ms})
-                pipe.expire(rkey, max(1, int(window_seconds) + 5))
-                pipe.execute()
                 return
             except HTTPException:
                 raise
@@ -223,7 +235,14 @@ rate_limiter = SlidingWindowRateLimiter()
 
 
 def client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    """Client address for rate limits and audit logs.
+
+    X-Forwarded-For is client-controlled except for the entries appended by our own
+    proxies, so only the Nth entry from the right is used (N = TRUSTED_PROXY_COUNT).
+    """
+    hops = get_settings().TRUSTED_PROXY_COUNT
+    if hops > 0:
+        parts = [x.strip() for x in request.headers.get("x-forwarded-for", "").split(",") if x.strip()]
+        if len(parts) >= hops:
+            return parts[-hops][:64]
     return request.client.host if request.client else "unknown"

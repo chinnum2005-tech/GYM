@@ -33,7 +33,7 @@ async def lifespan(_app: FastAPI):
     logger.info("%s API shutting down", settings.APP_NAME)
 
 
-_show_docs = settings.ENABLE_API_DOCS and settings.ENVIRONMENT.lower() != "production"
+_show_docs = settings.ENABLE_API_DOCS and not settings.is_production
 app = FastAPI(
     title=f"{settings.APP_NAME} API",
     description="Single-Gym Membership Management System backend (Customer Portal + Admin Portal).",
@@ -44,6 +44,44 @@ app = FastAPI(
     openapi_url="/openapi.json" if _show_docs else None,
 )
 
+class BodySizeLimitMiddleware:
+    """Reject oversized bodies before they are parsed or spooled to disk.
+
+    Counts the bytes actually received, so chunked requests without Content-Length
+    are limited too.
+    """
+
+    def __init__(self, app, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        too_large = JSONResponse(status_code=413, content={"detail": "Request body is too large."})
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > self.max_bytes:
+            return await too_large(scope, receive, send)
+
+        # Read up to the limit first, then replay the buffered messages to the app.
+        buffered, total, more = [], 0, True
+        while more:
+            message = await receive()
+            buffered.append(message)
+            if message["type"] != "http.request":
+                break
+            total += len(message.get("body", b""))
+            if total > self.max_bytes:
+                return await too_large(scope, receive, send)
+            more = message.get("more_body", False)
+
+        async def replay():
+            return buffered.pop(0) if buffered else await receive()
+
+        await self.app(scope, replay, send)
+
+
+app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.MAX_REQUEST_BODY_BYTES)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -78,7 +116,7 @@ async def security_headers_middleware(request: Request, call_next):
         "base-uri 'self'; "
         "form-action 'self'"
     )
-    if settings.ENVIRONMENT.lower() == "production":
+    if settings.is_production:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 

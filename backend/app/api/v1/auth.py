@@ -4,7 +4,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -23,6 +23,7 @@ from app.core.security import (
     get_user_permissions,
     hash_password,
     hash_token,
+    requires_2fa_enrollment,
     utcnow,
     verify_password,
 )
@@ -33,7 +34,7 @@ from app.core.totp import (
     generate_recovery_codes,
     generate_totp_secret,
     hash_recovery_code,
-    verify_totp_code,
+    matched_totp_counter,
 )
 from app.models.entities import (
     AdminProfile,
@@ -133,7 +134,7 @@ def _check_cookie_csrf_origin(request: Request) -> None:
             )
         return
 
-    if cfg.ENVIRONMENT.lower() == "production":
+    if cfg.is_production:
         if request.headers.get("x-requested-with", "").lower() != "xmlhttprequest":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -154,6 +155,16 @@ def _revoke_all_user_tokens(db: Session, user: User) -> int:
         t.revoked_at = now
     user.token_version = int(user.token_version or 0) + 1
     return len(tokens)
+
+
+def _invalidate_reset_tokens(db: Session, user_id) -> None:
+    """Outstanding reset links must not survive a credential or contact change."""
+    db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user_id, PasswordResetToken.consumed_at.is_(None))
+        .values(consumed_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
 
 
 def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
@@ -275,7 +286,6 @@ def _issue_session_tokens(
     _set_refresh_cookie(response, raw_refresh)
     return AuthTokenResponse(
         access_token=access_token,
-        refresh_token=raw_refresh,
         expires_in=expires_in,
         user=_build_user_summary(user, db),
     )
@@ -291,23 +301,29 @@ def _verify_user_2fa_code(db: Session, user: User, raw_code: str) -> tuple[bool,
     except ValueError:
         return False, "decrypt_error"
 
-    if verify_totp_code(secret, cleaned, window=1):
-        return True, "totp"
+    counter = matched_totp_counter(secret, cleaned)
+    if counter is not None:
+        # Each time-step is accepted once; the conditional UPDATE also settles parallel requests.
+        fresh = db.execute(
+            update(User)
+            .where(User.id == user.id, or_(User.totp_last_counter.is_(None), User.totp_last_counter < counter))
+            .values(totp_last_counter=counter)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        return (True, "totp") if fresh else (False, "replayed")
 
     # Fallback: single-use recovery code
-    rc_hash = hash_recovery_code(cleaned)
-    rc_rows = db.scalars(
-        select(RecoveryCode).where(
+    used = db.execute(
+        update(RecoveryCode)
+        .where(
             RecoveryCode.user_id == user.id,
+            RecoveryCode.code_hash == hash_recovery_code(cleaned),
             RecoveryCode.used_at.is_(None),
         )
-    ).all()
-    for rc in rc_rows:
-        if hmac.compare_digest(rc.code_hash, rc_hash):
-            rc.used_at = utcnow()
-            db.flush()
-            return True, "recovery_code"
-    return False, "invalid"
+        .values(used_at=utcnow())
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    return (True, "recovery_code") if used else (False, "invalid")
 
 
 def _store_new_recovery_codes(db: Session, user: User, count: int = 10) -> list[str]:
@@ -528,6 +544,8 @@ def login(
 
     ident = payload.identifier.strip()
     norm_email = ident.lower()
+    # Applies to unknown identifiers too, so it does not reveal which accounts exist.
+    rate_limiter.check(f"login_acct:{norm_email}", max_requests=12, window_seconds=300)
     digits = "".join(ch for ch in ident if ch.isdigit())
 
     if "@" in ident:
@@ -649,7 +667,7 @@ def login(
 
     # Mandatory/enabled 2FA gate for OWNER (and enabled/required STAFF)
     if user.totp_enabled:
-        challenge = create_challenge_token(user.id, "2fa_challenge", expire_minutes=5)
+        challenge = create_challenge_token(user.id, "2fa_challenge", expire_minutes=5, token_version=user.token_version or 0)
         db.commit()
         return AuthTokenResponse(
             requires_2fa=True,
@@ -657,12 +675,8 @@ def login(
             challenge_token=challenge,
         )
 
-    needs_enrollment = (
-        (user.role == UserRole.OWNER and cfg.ENFORCE_OWNER_2FA)
-        or (user.role == UserRole.STAFF and cfg.REQUIRE_STAFF_2FA)
-    )
-    if needs_enrollment:
-        challenge = create_challenge_token(user.id, "2fa_enroll", expire_minutes=10)
+    if requires_2fa_enrollment(user):
+        challenge = create_challenge_token(user.id, "2fa_enroll", expire_minutes=10, token_version=user.token_version or 0)
         db.commit()
         return AuthTokenResponse(
             requires_2fa=True,
@@ -689,6 +703,12 @@ def login(
 # ---------------------------------------------------------------------------
 # Two-Factor Authentication (TOTP + Single-Use Recovery Codes)
 # ---------------------------------------------------------------------------
+def _ensure_challenge_current(user: User | None, claims: dict) -> None:
+    """A challenge is void once the account is disabled or its sessions were revoked."""
+    if user is None or not user.is_active or int(claims.get("tv", -1)) != int(user.token_version or 0):
+        raise HTTPException(status_code=401, detail="Account unavailable.")
+
+
 def _resolve_2fa_user(
     db: Session,
     challenge_token: str | None,
@@ -699,8 +719,7 @@ def _resolve_2fa_user(
     if challenge_token:
         payload = decode_challenge_token(challenge_token, allowed_purposes)
         user = db.get(User, UUID(payload["sub"]))
-        if user is None or not user.is_active:
-            raise HTTPException(status_code=401, detail="Account unavailable.")
+        _ensure_challenge_current(user, payload)
         return user, True
     if current_user is not None:
         return current_user, False
@@ -751,7 +770,8 @@ def two_factor_enable(
         raise HTTPException(status_code=400, detail="Start 2FA enrollment first.")
 
     secret = decrypt_totp_secret(user.totp_secret_encrypted)
-    if not verify_totp_code(secret, payload.code, window=1):
+    counter = matched_totp_counter(secret, payload.code)
+    if counter is None:
         record_audit_log(
             db,
             actor=user,
@@ -765,6 +785,7 @@ def two_factor_enable(
 
     user.totp_enabled = True
     user.totp_verified_at = utcnow()
+    user.totp_last_counter = counter
     recovery_codes = _store_new_recovery_codes(db, user, count=10)
     record_audit_log(
         db,
@@ -796,8 +817,7 @@ def two_factor_verify(
     rate_limiter.check(f"2fa_verify:{ip}", max_requests=10, window_seconds=300)
     claims = decode_challenge_token(payload.challenge_token, ("2fa_challenge",))
     user = db.get(User, UUID(claims["sub"]))
-    if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail="Account unavailable.")
+    _ensure_challenge_current(user, claims)
 
     rate_limiter.check_blocked(f"2fa_block:{user.id}")
     rate_limiter.check(f"2fa_user:{user.id}", max_requests=8, window_seconds=300)
@@ -842,6 +862,7 @@ def two_factor_disable(
 ):
     cfg = get_settings()
     ip = client_ip(request)
+    rate_limiter.check(f"2fa_manage:{current_user.id}", max_requests=8, window_seconds=300)
     if current_user.role == UserRole.OWNER and cfg.ENFORCE_OWNER_2FA:
         raise HTTPException(
             status_code=403,
@@ -856,6 +877,7 @@ def two_factor_disable(
     current_user.totp_enabled = False
     current_user.totp_secret_encrypted = None
     current_user.totp_verified_at = None
+    current_user.totp_last_counter = None
     record_audit_log(
         db,
         actor=current_user,
@@ -875,6 +897,7 @@ def two_factor_regenerate_recovery_codes(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"2fa_manage:{current_user.id}", max_requests=8, window_seconds=300)
     if not current_user.totp_enabled:
         raise HTTPException(status_code=400, detail="Two-factor authentication is not enabled.")
     if not verify_password(payload.current_password, current_user.password_hash):
@@ -1002,7 +1025,14 @@ def confirm_password_reset_link(
         raise HTTPException(status_code=400, detail="Invalid or expired password reset link.")
     rate_limiter.check(f"pwreset_confirm_email:{user.email}", max_requests=10, window_seconds=300)
 
-    rec.consumed_at = now
+    claimed = db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.id == rec.id, PasswordResetToken.consumed_at.is_(None))
+        .values(consumed_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise HTTPException(status_code=400, detail="Invalid or expired password reset link.")
     user.password_hash = hash_password(payload.new_password)
     user.password_changed_at = now
     user.must_change_password = False
@@ -1036,6 +1066,7 @@ def change_password(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"change_password:{current_user.id}", max_requests=8, window_seconds=300)
     if not verify_password(payload.current_password, current_user.password_hash):
         raise HTTPException(status_code=401, detail="Current password is incorrect.")
     if payload.new_password == payload.current_password:
@@ -1045,6 +1076,7 @@ def change_password(
     current_user.password_changed_at = utcnow()
     current_user.must_change_password = False
     _revoke_all_user_tokens(db, current_user)
+    _invalidate_reset_tokens(db, current_user.id)
     record_audit_log(
         db,
         actor=current_user,
@@ -1181,6 +1213,7 @@ def confirm_contact_change(
         prev_val = _mask_target(old_phone)
 
     req.consumed_at = now
+    _invalidate_reset_tokens(db, current_user.id)
     record_audit_log(
         db,
         actor=current_user,
@@ -1270,13 +1303,24 @@ def refresh_tokens(
     if user is None or not user.is_active:
         raise HTTPException(status_code=401, detail="Account unavailable.")
 
+    if requires_2fa_enrollment(user):
+        raise HTTPException(status_code=401, detail="Two-factor setup required. Please sign in again.")
+
     # Rotate refresh token within the same family
     cfg = get_settings()
     new_raw = generate_secure_token(48)
     new_hash = hash_token(new_raw)
     fam = rt.family_id or secrets.token_hex(16)
-    rt.revoked_at = now
-    rt.replaced_by_hash = new_hash
+    # Conditional update: of two parallel refreshes with one token, only one may rotate it.
+    rotated = db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.id == rt.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now, replaced_by_hash=new_hash)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not rotated:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="Refresh token invalid or revoked.")
     db.add(
         RefreshToken(
             user_id=user.id,
@@ -1295,7 +1339,6 @@ def refresh_tokens(
     _set_refresh_cookie(response, new_raw)
     return AuthTokenResponse(
         access_token=access_token,
-        refresh_token=new_raw,
         expires_in=expires_in,
         user=_build_user_summary(user, db),
     )
@@ -1500,4 +1543,11 @@ def accept_staff_invitation(
         new_value={"email": email, "designation": inv.designation, "permissions": valid_keys},
         ip_address=client_ip(request),
     )
+    if requires_2fa_enrollment(staff_user):
+        db.commit()
+        return AuthTokenResponse(
+            requires_2fa=True,
+            enrollment_required=True,
+            challenge_token=create_challenge_token(staff_user.id, "2fa_enroll", expire_minutes=10),
+        )
     return _issue_session_tokens(db, staff_user, response, request)

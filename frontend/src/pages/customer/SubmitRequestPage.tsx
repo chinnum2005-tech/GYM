@@ -156,13 +156,19 @@ export const SubmitRequestPage: React.FC = () => {
                   <p className="text-xs text-muted">{quote.duration_days} Days Validity</p>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-muted">Original Price</span>
+                  <span className="text-muted">Plan Fee</span>
                   <span className="tabular-nums">{formatINR(quote.original_price)}</span>
                 </div>
                 {Number(quote.total_discount) > 0 && (
                   <div className="flex justify-between text-emerald-400">
                     <span>Discount</span>
                     <span className="tabular-nums">- {formatINR(quote.total_discount)}</span>
+                  </div>
+                )}
+                {Number(quote.admission_fee) > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-muted">Admission Fee</span>
+                    <span className="tabular-nums">+ {formatINR(quote.admission_fee)}</span>
                   </div>
                 )}
                 {Number(quote.tax_amount) > 0 && (
@@ -172,7 +178,7 @@ export const SubmitRequestPage: React.FC = () => {
                   </div>
                 )}
                 <div className="pt-3 border-t border-line flex justify-between items-baseline">
-                  <span className="font-semibold text-white">Estimated Payable</span>
+                  <span className="font-semibold text-white">Total Payable</span>
                   <span className="text-2xl font-display font-bold text-accent tabular-nums">
                     {formatINR(quote.final_amount)}
                   </span>

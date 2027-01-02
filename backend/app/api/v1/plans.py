@@ -1,12 +1,13 @@
 from decimal import Decimal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.rate_limit import client_ip, rate_limiter
 from app.core.security import get_optional_user
 from app.models.entities import MembershipPlan, User
 from app.schemas.admin import GymSettingsPublic
@@ -21,17 +22,21 @@ def serialize_plan(plan: MembershipPlan) -> PlanResponse:
     orig = money(plan.original_price)
     offer = money(plan.offer_price) if plan.offer_price is not None else None
     effective = offer if (offer is not None and offer < orig) else orig
+    admission = max(Decimal("0.00"), money(getattr(plan, "admission_fee", Decimal("0.00"))))
     disc_amt = max(Decimal("0.00"), money(orig - effective))
     disc_pct = int(round((disc_amt / orig) * 100)) if orig > 0 else 0
     return PlanResponse(
         id=plan.id,
         name=plan.name,
         slug=plan.slug,
+        category=getattr(plan, "category", "GENERAL") or "GENERAL",
         description=plan.description,
         duration_days=plan.duration_days,
         original_price=orig,
         offer_price=offer,
         effective_price=effective,
+        admission_fee=admission,
+        total_with_admission=money(effective + admission),
         discount_amount=disc_amt,
         discount_percentage=disc_pct,
         facilities=plan.facilities or [],
@@ -65,9 +70,12 @@ def get_plan(plan_id: UUID, db: Session = Depends(get_db)):
 @router.post("/plans/quote", response_model=PricingQuoteResponse)
 def get_pricing_quote(
     payload: PricingQuoteRequest,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_user),
 ):
+    if payload.coupon_code:
+        rate_limiter.check(f"coupon_quote:{client_ip(request)}", max_requests=30, window_seconds=300)
     bd = calculate_price_breakdown(
         db,
         plan_id=payload.plan_id,
@@ -78,9 +86,11 @@ def get_pricing_quote(
     return PricingQuoteResponse(
         plan_id=bd.plan.id,
         plan_name=bd.plan.name,
+        plan_category=getattr(bd.plan, "category", "GENERAL") or "GENERAL",
         duration_days=bd.plan.duration_days,
         original_price=bd.original_price,
         base_price=bd.base_price,
+        admission_fee=bd.admission_fee,
         plan_discount=bd.plan_discount,
         coupon_discount=bd.coupon_discount,
         total_discount=bd.total_discount,

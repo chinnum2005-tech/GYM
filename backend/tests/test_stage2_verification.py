@@ -121,15 +121,8 @@ def test_production_config_rejects_default_seed_passwords_and_insecure_samesite(
 def test_redis_rate_limiter_distributed_window_and_blocking():
     limiter = SlidingWindowRateLimiter()
     fake_redis = MagicMock()
-    pipe = MagicMock()
-    fake_redis.pipeline.return_value = pipe
-
-    # First check: count=0 (allowed); second check: count=2 >= max_requests=2 (429)
-    pipe.execute.side_effect = [
-        (0, 0),
-        (1, 0),  # zadd+expire
-        (0, 2),  # blocked!
-    ]
+    # The script returns 1 when the request is recorded and 0 when the window is full.
+    fake_redis.eval.side_effect = [1, 0]
     fake_redis.ttl.return_value = 42
 
     with patch.object(limiter, "_get_redis", return_value=fake_redis):
@@ -188,7 +181,7 @@ def test_cookie_attributes_csrf_origin_blocking_and_cors(client, monkeypatch):
         assert "samesite=none" in set_cookie
         assert "path=/api/v1/auth" in set_cookie
 
-        raw_refresh = reg.json()["refresh_token"]
+        raw_refresh = reg.cookies.get("refresh_token")
 
         # Malicious cross-origin CSRF attempt on cookie-authenticated /refresh -> 403
         # (Pass cookie explicitly since TestClient uses http://testserver while cookie has Secure flag.)
@@ -315,6 +308,15 @@ class _SharedFakeRedis:
     def pipeline(self, transaction: bool = True):
         return _SharedFakePipeline(self)
 
+    def eval(self, _script, _numkeys, key, cutoff, limit, score, member, _ttl):
+        window = self.zsets.setdefault(key, {})
+        for old in [m for m, s in window.items() if s <= cutoff]:
+            del window[old]
+        if len(window) >= int(limit):
+            return 0
+        window[member] = score
+        return 1
+
 
 class _SharedFakePipeline:
     def __init__(self, store: _SharedFakeRedis):
@@ -430,7 +432,7 @@ def test_cross_instance_owner_session_revocation(client, db_session):
     )
     assert login_r.status_code == 200
     tok = login_r.json()["access_token"]
-    rt = login_r.json()["refresh_token"]
+    rt = login_r.cookies.get("refresh_token")
     headers = {"Authorization": f"Bearer {tok}"}
 
     # Simulate Worker A revoking all sessions
@@ -468,7 +470,8 @@ def test_csrf_referer_and_missing_headers_blocked_in_production(client, monkeypa
             "password": "StrongPassword@123",
         },
     )
-    raw_refresh = reg.json()["refresh_token"]
+    raw_refresh = reg.cookies.get("refresh_token")
+    client.cookies.clear()
     client.cookies.set("refresh_token", raw_refresh)
 
     monkeypatch.setenv("ENVIRONMENT", "production")

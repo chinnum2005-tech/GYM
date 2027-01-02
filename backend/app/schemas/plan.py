@@ -8,10 +8,12 @@ from app.models.enums import DiscountType
 
 class PlanBase(BaseModel):
     name: str = Field(..., min_length=2, max_length=120)
+    category: str = Field(default="GENERAL", min_length=2, max_length=60)
     description: str = Field(default="", max_length=2000)
     duration_days: int = Field(..., gt=0, le=3650)
     original_price: Decimal = Field(..., ge=0)
     offer_price: Decimal | None = Field(default=None, ge=0)
+    admission_fee: Decimal = Field(default=Decimal("0.00"), ge=0)
     facilities: list[str] = Field(default_factory=list)
     is_featured: bool = False
     is_active: bool = True
@@ -21,6 +23,7 @@ class PlanBase(BaseModel):
     def validate_offer(self):
         if self.offer_price is not None and self.offer_price > self.original_price:
             raise ValueError("Offer price cannot exceed original price.")
+        self.category = (self.category or "GENERAL").strip().upper()
         return self
 
 
@@ -30,10 +33,12 @@ class PlanCreate(PlanBase):
 
 class PlanUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
+    category: str | None = Field(default=None, min_length=2, max_length=60)
     description: str | None = Field(default=None, max_length=2000)
     duration_days: int | None = Field(default=None, gt=0, le=3650)
     original_price: Decimal | None = Field(default=None, ge=0)
     offer_price: Decimal | None = Field(default=None, ge=0)
+    admission_fee: Decimal | None = Field(default=None, ge=0)
     clear_offer_price: bool = False
     facilities: list[str] | None = None
     is_featured: bool | None = None
@@ -51,11 +56,14 @@ class PlanResponse(BaseModel):
     id: UUID
     name: str
     slug: str
+    category: str = "GENERAL"
     description: str
     duration_days: int
     original_price: Decimal
     offer_price: Decimal | None = None
     effective_price: Decimal
+    admission_fee: Decimal = Decimal("0.00")
+    total_with_admission: Decimal = Decimal("0.00")
     discount_amount: Decimal
     discount_percentage: int
     facilities: list[str]
@@ -140,9 +148,11 @@ class PricingQuoteRequest(BaseModel):
 class PricingQuoteResponse(BaseModel):
     plan_id: UUID
     plan_name: str
+    plan_category: str = "GENERAL"
     duration_days: int
     original_price: Decimal
     base_price: Decimal
+    admission_fee: Decimal = Decimal("0.00")
     plan_discount: Decimal
     coupon_discount: Decimal
     total_discount: Decimal

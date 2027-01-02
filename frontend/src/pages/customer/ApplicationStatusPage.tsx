@@ -178,8 +178,13 @@ export const ApplicationStatusPage: React.FC = () => {
                 <p className="text-sm text-muted">{req.duration_days_snapshot} days validity</p>
               </div>
               <div className="text-right">
-                <p className="text-xs text-muted">Payable Amount</p>
+                <p className="text-xs text-muted">Total Payable</p>
                 <p className="text-2xl font-display font-bold text-accent">{formatINR(req.final_amount)}</p>
+                {Number(req.admission_fee_snapshot) > 0 && (
+                  <p className="text-[11px] text-muted mt-0.5 tabular-nums">
+                    Plan {formatINR(req.plan_price_snapshot)} + Admission {formatINR(req.admission_fee_snapshot)}
+                  </p>
+                )}
               </div>
             </div>
 

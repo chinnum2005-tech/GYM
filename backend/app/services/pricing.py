@@ -63,6 +63,7 @@ class PriceBreakdown:
     plan: MembershipPlan
     original_price: Decimal
     base_price: Decimal
+    admission_fee: Decimal
     plan_discount: Decimal
     coupon: Coupon | None
     coupon_discount: Decimal
@@ -233,7 +234,9 @@ def calculate_price_breakdown(
             coupon_discount = best_discount
 
     total_discount = min(original_price, money(plan_discount + coupon_discount))
-    subtotal = max(Decimal("0.00"), money(original_price - total_discount))
+    admission_fee = max(Decimal("0.00"), money(getattr(plan, "admission_fee", Decimal("0.00"))))
+    discounted_plan_total = max(Decimal("0.00"), money(original_price - total_discount))
+    subtotal = money(discounted_plan_total + admission_fee)
 
     tax_rate = money(settings.tax_rate) if settings.tax_enabled else Decimal("0.00")
     tax_amount = money(subtotal * (tax_rate / Decimal("100"))) if settings.tax_enabled else Decimal("0.00")
@@ -243,6 +246,7 @@ def calculate_price_breakdown(
         plan=plan,
         original_price=original_price,
         base_price=base_price,
+        admission_fee=admission_fee,
         plan_discount=plan_discount,
         coupon=applied_coupon,
         coupon_discount=coupon_discount,

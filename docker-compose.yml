@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gym_pass}
       POSTGRES_DB: ${POSTGRES_DB:-gym_db}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -45,10 +45,12 @@ services:
       REDIS_URL: redis://redis:6379/0
       SMTP_PORT: ${SMTP_PORT:-2525}
       SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      # nginx in the frontend container is the one trusted proxy
+      TRUSTED_PROXY_COUNT: "1"
     volumes:
       - uploads_data:/app/uploads
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
   frontend:
     build: ./frontend

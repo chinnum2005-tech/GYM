@@ -3,7 +3,7 @@ import logging
 from datetime import timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -367,9 +367,23 @@ def verify_otp_code(
             detail="Maximum verification attempts exceeded. Please request a new code later.",
         )
 
+    # Count the attempt atomically before comparing, so parallel guesses cannot share one slot.
+    claimed = db.execute(
+        update(OtpCode)
+        .where(OtpCode.id == otp.id, OtpCode.consumed_at.is_(None), OtpCode.attempts < cfg.OTP_MAX_ATTEMPTS)
+        .values(attempts=OtpCode.attempts + 1)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    db.commit()
+    db.refresh(otp)
+    if not claimed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired verification code.",
+        )
+
     expected_hash = hash_otp_code(norm, purpose.value, code)
     if not hmac.compare_digest(otp.code_hash, expected_hash):
-        otp.attempts += 1
         if otp.attempts >= cfg.OTP_MAX_ATTEMPTS:
             otp.consumed_at = now
             rate_limiter.block(f"otp_verify_block:{norm}", cfg.OTP_ABUSE_BLOCK_MINUTES * 60)
@@ -393,6 +407,16 @@ def verify_otp_code(
             detail="Invalid or expired verification code.",
         )
 
-    otp.consumed_at = now
-    db.flush()
+    used = db.execute(
+        update(OtpCode)
+        .where(OtpCode.id == otp.id, OtpCode.consumed_at.is_(None))
+        .values(consumed_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not used:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired verification code.",
+        )
+    db.refresh(otp)
     return True

@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   ArrowRight,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { usePublicPlans, usePublicSettings } from '../../lib/hooks'
 import { formatINR } from '../../lib/format'
+import { formatDurationLabel, groupPlansByCategory } from '../../lib/planCategories'
 import { Button, Card } from '../../components/ui'
 
 const GALLERY = [
@@ -46,6 +47,11 @@ export const LandingPage: React.FC = () => {
   const { data: gym } = usePublicSettings()
   const { data: plans } = usePublicPlans()
   const navigate = useNavigate()
+  const [selectedCategory, setSelectedCategory] = useState<string>('STRENGTH')
+
+  const planGroups = useMemo(() => groupPlansByCategory(plans || []), [plans])
+  const activeGroup =
+    planGroups.find((g) => g.key === selectedCategory) || planGroups[0] || null
 
   const hours = gym?.operating_hours || {
     'Monday - Friday': '05:30 AM – 10:30 PM',
@@ -216,81 +222,123 @@ export const LandingPage: React.FC = () => {
       {/* Membership Plans */}
       <section className="py-20 border-y border-line/70 bg-surface/40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-12">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-8">
             <div>
               <p className="text-xs font-bold uppercase tracking-[0.2em] text-accent">Membership Plans</p>
               <h2 className="text-3xl sm:text-4xl font-display font-extrabold text-fg mt-2">
                 Transparent, live pricing.
               </h2>
+              <p className="text-xs sm:text-sm text-muted mt-1">
+                Regular memberships carry a one-time ₹500 admission fee. Personal Training packages require no admission fee.
+              </p>
             </div>
             <Link to="/plans">
               <Button variant="soft" size="sm">
-                Compare all plans <ArrowRight className="h-3.5 w-3.5" />
+                View all 12 plans <ArrowRight className="h-3.5 w-3.5" />
               </Button>
             </Link>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
-            {plans?.map((p) => (
-              <Card
-                key={p.id}
-                hoverable
-                className={`p-6 flex flex-col justify-between relative ${
-                  p.is_featured ? 'border-accent/60 ring-1 ring-accent/25' : ''
-                }`}
-              >
-                {p.is_featured && (
-                  <span className="absolute -top-3 left-5 rounded-full btn-primary-themed text-[10px] font-bold uppercase tracking-wider px-3.5 py-1">
-                    Recommended
-                  </span>
-                )}
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="text-xl font-display font-extrabold text-fg">{p.name}</h3>
-                    {p.discount_percentage > 0 && (
-                      <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 whitespace-nowrap">
-                        {p.discount_percentage}% OFF
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-muted mt-1">{p.duration_days} Days Validity</p>
-
-                  <div className="mt-5 flex items-baseline gap-2.5">
-                    <span className="text-3xl font-display font-extrabold text-accent tabular-nums">
-                      {formatINR(p.effective_price)}
-                    </span>
-                    {Number(p.discount_amount) > 0 && (
-                      <span className="text-sm text-muted line-through tabular-nums">
-                        {formatINR(p.original_price)}
-                      </span>
-                    )}
-                  </div>
-
-                  <p className="text-xs text-muted mt-3 leading-relaxed">{p.description}</p>
-
-                  <ul className="mt-5 space-y-2.5 text-xs text-fg/90">
-                    {p.facilities?.map((f, i) => (
-                      <li key={i} className="flex items-start gap-2.5">
-                        <span className="h-4 w-4 rounded-full bg-accent/15 text-accent flex items-center justify-center shrink-0 mt-0.5">
-                          <Check className="h-3 w-3" />
-                        </span>
-                        <span>{f}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <Button
-                  className="w-full mt-7"
-                  variant={p.is_featured ? 'primary' : 'soft'}
-                  onClick={() => navigate(`/submit-request?planId=${p.id}`)}
+          {planGroups.length > 0 && (
+            <div className="flex flex-wrap gap-2 mb-8">
+              {planGroups.map((g) => (
+                <button
+                  key={g.key}
+                  type="button"
+                  onClick={() => setSelectedCategory(g.key)}
+                  className={`px-4 py-2 rounded-full text-xs font-semibold transition-all border ${
+                    activeGroup?.key === g.key
+                      ? 'btn-primary-themed border-transparent shadow-soft'
+                      : 'bg-surface border-line text-muted hover:text-fg hover:border-accent/40'
+                  }`}
                 >
-                  Request {p.name}
-                  <ArrowRight className="h-4 w-4" />
-                </Button>
-              </Card>
-            ))}
-          </div>
+                  {g.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {activeGroup && (
+            <div
+              className={`grid grid-cols-1 md:grid-cols-2 gap-6 ${
+                activeGroup.plans.length >= 4 ? 'xl:grid-cols-4' : 'xl:grid-cols-2 max-w-4xl'
+              }`}
+            >
+              {activeGroup.plans.map((p) => {
+                const hasAdmission = Number(p.admission_fee) > 0
+                return (
+                  <Card
+                    key={p.id}
+                    hoverable
+                    className={`p-6 flex flex-col justify-between relative ${
+                      p.is_featured ? 'border-accent/60 ring-1 ring-accent/25' : ''
+                    }`}
+                  >
+                    {p.is_featured && (
+                      <span className="absolute -top-3 left-5 rounded-full btn-primary-themed text-[10px] font-bold uppercase tracking-wider px-3.5 py-1">
+                        Recommended
+                      </span>
+                    )}
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="text-lg font-display font-extrabold text-fg leading-snug">{p.name}</h3>
+                        {p.discount_percentage > 0 && (
+                          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 whitespace-nowrap">
+                            {p.discount_percentage}% OFF
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-muted mt-1">{formatDurationLabel(p.duration_days)}</p>
+
+                      <div className="mt-5 flex items-baseline gap-2.5">
+                        <span className="text-3xl font-display font-extrabold text-accent tabular-nums">
+                          {formatINR(p.effective_price)}
+                        </span>
+                        {Number(p.discount_amount) > 0 && (
+                          <span className="text-sm text-muted line-through tabular-nums">
+                            {formatINR(p.original_price)}
+                          </span>
+                        )}
+                      </div>
+
+                      {hasAdmission ? (
+                        <p className="text-[11px] text-muted mt-1.5 tabular-nums">
+                          + {formatINR(p.admission_fee)} admission fee • Total{' '}
+                          <span className="font-semibold text-fg">{formatINR(p.total_with_admission)}</span>
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-emerald-400 font-semibold mt-1.5">
+                          No admission fee
+                        </p>
+                      )}
+
+                      <p className="text-xs text-muted mt-3 leading-relaxed">{p.description}</p>
+
+                      <ul className="mt-4 space-y-2 text-xs text-fg/90">
+                        {p.facilities?.map((f, i) => (
+                          <li key={i} className="flex items-start gap-2.5">
+                            <span className="h-4 w-4 rounded-full bg-accent/15 text-accent flex items-center justify-center shrink-0 mt-0.5">
+                              <Check className="h-3 w-3" />
+                            </span>
+                            <span>{f}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <Button
+                      className="w-full mt-6"
+                      variant={p.is_featured ? 'primary' : 'soft'}
+                      onClick={() => navigate(`/submit-request?planId=${p.id}`)}
+                    >
+                      Request Plan
+                      <ArrowRight className="h-4 w-4" />
+                    </Button>
+                  </Card>
+                )
+              })}
+            </div>
+          )}
         </div>
       </section>
 

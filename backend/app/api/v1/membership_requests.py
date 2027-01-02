@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.events import event_broker
-from app.core.rate_limit import client_ip
+from app.core.rate_limit import client_ip, rate_limiter
 from app.core.security import (
     get_active_membership,
     get_current_user,
@@ -17,7 +17,7 @@ from app.core.security import (
     require_permission,
     utcnow,
 )
-from app.core.uploads import read_stored_image, save_validated_image
+from app.core.uploads import delete_stored_image, read_stored_image, save_validated_image
 from app.models.entities import MembershipRequest, Payment, User
 from app.models.enums import (
     MembershipRequestStatus,
@@ -40,6 +40,7 @@ from app.schemas.requests import (
 )
 from app.services.audit import record_audit_log
 from app.services.membership_request_service import (
+    _lock_request,
     _notify_admins,
     approve_request_payment_and_activate,
     mark_request_under_review,
@@ -110,7 +111,7 @@ def get_my_access_status(
             active_membership_number=active.membership_number,
             active_plan_name=active.plan_name_snapshot,
             active_expiry=active.end_date,
-            latest_request=serialize_membership_request(latest_req, db) if latest_req else None,
+            latest_request=serialize_membership_request(latest_req, db, for_member=True) if latest_req else None,
             can_access_dashboard=True,
             can_submit_request=True,
         )
@@ -121,7 +122,7 @@ def get_my_access_status(
         access_stage=stage,
         has_active_membership=False,
         membership_status="NONE",
-        latest_request=serialize_membership_request(latest_req, db) if latest_req else None,
+        latest_request=serialize_membership_request(latest_req, db, for_member=True) if latest_req else None,
         can_access_dashboard=False,
         can_submit_request=not has_open_req,
     )
@@ -134,6 +135,9 @@ def submit_membership_request(
     user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"mreq_create:{user.id}", max_requests=10, window_seconds=3600)
+    # Serialise submissions per member so two parallel requests cannot both pass the check.
+    db.execute(select(User.id).where(User.id == user.id).with_for_update())
     open_req = db.scalar(
         select(MembershipRequest).where(
             MembershipRequest.customer_id == user.id,
@@ -161,6 +165,7 @@ def submit_membership_request(
         plan_name_snapshot=bd.plan.name,
         duration_days_snapshot=bd.plan.duration_days,
         plan_price_snapshot=bd.original_price,
+        admission_fee_snapshot=bd.admission_fee,
         discount_snapshot=bd.total_discount,
         tax_rate_snapshot=bd.tax_rate,
         tax_amount_snapshot=bd.tax_amount,
@@ -209,7 +214,7 @@ def submit_membership_request(
     db.commit()
     db.refresh(mreq)
     event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": mreq.status.value})
-    return serialize_membership_request(mreq, db)
+    return serialize_membership_request(mreq, db, for_member=True)
 
 
 @router.get("/membership-requests/me", response_model=list[MembershipRequestResponse])
@@ -222,7 +227,7 @@ def list_my_membership_requests(
         .where(MembershipRequest.customer_id == user.id)
         .order_by(MembershipRequest.created_at.desc())
     ).all()
-    return [serialize_membership_request(r, db) for r in rows]
+    return [serialize_membership_request(r, db, for_member=True) for r in rows]
 
 
 @router.get("/membership-requests/{request_id}", response_model=MembershipRequestResponse)
@@ -235,15 +240,15 @@ def get_membership_request_detail(
     if mreq is None:
         raise HTTPException(status_code=404, detail="Payment request not found.")
     _ensure_can_view_request(db, user, mreq)
-    return serialize_membership_request(mreq, db)
+    return serialize_membership_request(mreq, db, for_member=user.role == UserRole.CUSTOMER)
 
 
 @router.post("/membership-requests/{request_id}/submit-proof", response_model=MembershipRequestResponse)
 async def member_submit_payment_proof(
     request_id: UUID,
     request: Request,
-    payment_reference: str | None = Form(default=None),
-    proof_notes: str | None = Form(default=None),
+    payment_reference: str | None = Form(default=None, max_length=120),
+    proof_notes: str | None = Form(default=None, max_length=1000),
     screenshot: UploadFile | None = File(default=None),
     user: User = Depends(require_customer),
     db: Session = Depends(get_db),
@@ -252,22 +257,31 @@ async def member_submit_payment_proof(
     if mreq is None or mreq.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Payment request not found.")
 
+    # Check everything cheap before writing to disk, so refused requests leave no files behind.
+    rate_limiter.check(f"proof_upload:{user.id}", max_requests=10, window_seconds=600)
+    if mreq.status not in (MembershipRequestStatus.QR_SENT, MembershipRequestStatus.PAYMENT_SUBMITTED):
+        raise HTTPException(status_code=400, detail="Payment proof can only be submitted after the owner shares the UPI QR code.")
+
     shot_path: str | None = None
     shot_mime: str | None = None
     if screenshot is not None and screenshot.filename:
         shot_path, shot_mime = await save_validated_image(screenshot, "proofs")
 
-    updated = submit_payment_proof(
-        db,
-        req=mreq,
-        customer=user,
-        payment_reference=payment_reference,
-        screenshot_path=shot_path,
-        screenshot_mime=shot_mime,
-        proof_notes=proof_notes,
-        ip_address=client_ip(request),
-    )
-    return serialize_membership_request(updated, db)
+    try:
+        updated = submit_payment_proof(
+            db,
+            req=mreq,
+            customer=user,
+            payment_reference=payment_reference,
+            screenshot_path=shot_path,
+            screenshot_mime=shot_mime,
+            proof_notes=proof_notes,
+            ip_address=client_ip(request),
+        )
+    except Exception:
+        delete_stored_image(shot_path)
+        raise
+    return serialize_membership_request(updated, db, for_member=True)
 
 
 @router.get("/membership-requests/{request_id}/qr-image")
@@ -313,7 +327,7 @@ def cancel_my_membership_request(
     user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
-    mreq = db.get(MembershipRequest, request_id)
+    mreq = _lock_request(db, request_id)
     if mreq is None or mreq.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Payment request not found.")
     if mreq.status not in (
@@ -339,7 +353,7 @@ def cancel_my_membership_request(
     db.commit()
     db.refresh(mreq)
     event_broker.publish("membership_request_updated", {"request_id": str(mreq.id), "status": "CANCELLED"})
-    return serialize_membership_request(mreq, db)
+    return serialize_membership_request(mreq, db, for_member=True)
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +528,7 @@ def admin_record_offline_for_request(
 ):
     if payload.payment_method not in (PaymentMethod.CASH_AT_GYM, PaymentMethod.UPI_AT_GYM, PaymentMethod.UPI_QR):
         raise HTTPException(status_code=400, detail="Use UPI_QR, CASH_AT_GYM, or UPI_AT_GYM.")
-    mreq = db.get(MembershipRequest, request_id)
+    mreq = _lock_request(db, request_id)
     if mreq is None:
         raise HTTPException(status_code=404, detail="Payment request not found.")
     if mreq.status not in (
@@ -524,8 +538,16 @@ def admin_record_offline_for_request(
     ):
         raise HTTPException(status_code=400, detail="Cannot record offline payment in current status.")
 
-    payment = Payment(
-        receipt_number=generate_code("RCP"),
+    # One pending payment per request: supersede the member's own proof record, keep history.
+    payment = db.scalar(
+        select(Payment).where(
+            Payment.membership_request_id == mreq.id, Payment.status == PaymentStatus.PENDING
+        )
+    )
+    if payment is None:
+        payment = Payment(receipt_number=generate_code("RCP"))
+        db.add(payment)
+    for field, value in dict(
         membership_request_id=mreq.id,
         user_id=mreq.customer_id,
         amount=money(mreq.final_amount),
@@ -535,8 +557,8 @@ def admin_record_offline_for_request(
         offline_reference=payload.offline_reference.strip(),
         internal_notes=payload.internal_notes,
         confirmation_status=PaymentConfirmationStatus.AWAITING_ADMIN_CONFIRMATION,
-    )
-    db.add(payment)
+    ).items():
+        setattr(payment, field, value)
     mreq.payment_reference = payment.offline_reference
     mreq.proof_submitted_at = utcnow()
     mreq.status = MembershipRequestStatus.PAYMENT_SUBMITTED

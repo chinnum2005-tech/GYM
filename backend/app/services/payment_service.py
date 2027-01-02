@@ -8,7 +8,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.events import event_broker
@@ -35,8 +35,30 @@ def _lock_payment(db: Session, payment_id: UUID) -> Payment | None:
     """Lock the payment row for update on PostgreSQL (no-op fallback on SQLite)."""
     stmt = select(Payment).where(Payment.id == payment_id)
     if db.bind and db.bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     return db.scalar(stmt)
+
+
+def ensure_reference_unused(db: Session, reference: str, payment_id: UUID | None) -> None:
+    """One UTR / receipt number can pay for one thing only."""
+    norm = reference.replace(" ", "").lower()
+    if db.bind and db.bind.dialect.name == "postgresql":
+        # Held until commit, so two approvals of the same reference run one after the other.
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtext(norm))))
+    stmt = select(Payment.receipt_number).where(
+        func.lower(func.replace(Payment.offline_reference, " ", "")) == norm,
+        Payment.status.in_(
+            [PaymentStatus.SUCCESS, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED]
+        ),
+    )
+    if payment_id is not None:
+        stmt = stmt.where(Payment.id != payment_id)
+    receipt = db.scalar(stmt.limit(1))
+    if receipt:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This transaction reference was already used on receipt {receipt}.",
+        )
 
 
 def create_offline_payment_request(
@@ -150,6 +172,10 @@ def confirm_offline_payment(
             status_code=400,
             detail="Use the Payment Requests queue to approve UPI QR membership requests.",
         )
+
+    if reg.status not in (RegistrationStatus.DRAFT, RegistrationStatus.PENDING_PAYMENT):
+        raise HTTPException(status_code=400, detail=f"This registration is {reg.status.value} and cannot be activated.")
+    ensure_reference_unused(db, offline_reference.strip(), payment.id)
 
     now = utcnow()
     payment.status = PaymentStatus.SUCCESS

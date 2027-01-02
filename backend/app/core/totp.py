@@ -69,6 +69,20 @@ def verify_totp_code(secret: str, code: str, window: int = 1, step: int = 30, di
     return matched
 
 
+def matched_totp_counter(secret: str, code: str, window: int = 1, step: int = 30) -> int | None:
+    """Return the time-step the code belongs to, so callers can refuse to accept it twice."""
+    cleaned = "".join(ch for ch in (code or "") if ch.isdigit())
+    if len(cleaned) != 6:
+        return None
+    now = int(time.time())
+    found = None
+    for delta in range(-window, window + 1):
+        at = now + delta * step
+        if hmac.compare_digest(generate_totp_code(secret, for_time=at, step=step), cleaned):
+            found = at // step
+    return found
+
+
 def build_totp_uri(secret: str, account_email: str, issuer: str | None = None) -> str:
     label_issuer = (issuer or get_settings().APP_NAME).strip()
     label = quote(f"{label_issuer}:{account_email.strip()}", safe=":")

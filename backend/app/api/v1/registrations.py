@@ -6,9 +6,17 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.events import event_broker
-from app.core.security import get_current_user, require_customer
-from app.models.entities import Membership, Registration, User
-from app.models.enums import MembershipStatus, RegistrationStatus, RegistrationType, UserRole
+from app.core.rate_limit import rate_limiter
+from app.core.security import get_current_user, require_any_permission, require_customer
+from app.models.entities import Membership, Payment, Registration, User
+from app.models.enums import (
+    MembershipStatus,
+    PaymentConfirmationStatus,
+    PaymentStatus,
+    RegistrationStatus,
+    RegistrationType,
+    UserRole,
+)
 from app.schemas.commerce import (
     RegistrationCreateRequest,
     RegistrationDetailsUpdate,
@@ -26,7 +34,18 @@ def _get_authorized_registration(db: Session, registration_id: UUID, user: User)
         raise HTTPException(status_code=404, detail="Registration not found.")
     if user.role == UserRole.CUSTOMER and reg.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied to this registration.")
+    require_any_permission(db, user, "view_membership_requests", "view_customers")
     return reg
+
+
+def _pending_payments(db: Session, registration_id: UUID) -> list[Payment]:
+    return list(
+        db.scalars(
+            select(Payment).where(
+                Payment.registration_id == registration_id, Payment.status == PaymentStatus.PENDING
+            )
+        )
+    )
 
 
 @router.post("", response_model=RegistrationResponse, status_code=status.HTTP_201_CREATED)
@@ -35,6 +54,7 @@ def create_registration(
     user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"registration_create:{user.id}", max_requests=10, window_seconds=3600)
     # Authoritative backend pricing calculation
     bd = calculate_price_breakdown(
         db,
@@ -69,6 +89,7 @@ def create_registration(
         plan_name_snapshot=bd.plan.name,
         duration_days_snapshot=bd.plan.duration_days,
         original_price=bd.original_price,
+        admission_fee_snapshot=bd.admission_fee,
         discount_amount=bd.total_discount,
         tax_rate=bd.tax_rate,
         tax_amount=bd.tax_amount,
@@ -114,6 +135,15 @@ def update_registration_details(
     if payload.phone is not None:
         reg.phone = "".join(ch for ch in payload.phone if ch.isdigit())
 
+    # Once payment has been requested the price is frozen; contact details stay editable.
+    if _pending_payments(db, reg.id):
+        new_code = (payload.coupon_code or "").strip().upper()
+        if payload.clear_coupon or (payload.coupon_code is not None and new_code != (reg.coupon_code_snapshot or "")):
+            raise HTTPException(status_code=409, detail="The price cannot change after payment was requested.")
+        db.commit()
+        db.refresh(reg)
+        return reg
+
     # Always recalculate price from authoritative live plan + coupon rules
     coupon_to_use = None if payload.clear_coupon else (
         payload.coupon_code if payload.coupon_code is not None else reg.coupon_code_snapshot
@@ -128,6 +158,7 @@ def update_registration_details(
     reg.plan_name_snapshot = bd.plan.name
     reg.duration_days_snapshot = bd.plan.duration_days
     reg.original_price = bd.original_price
+    reg.admission_fee_snapshot = bd.admission_fee
     reg.discount_amount = bd.total_discount
     reg.tax_rate = bd.tax_rate
     reg.tax_amount = bd.tax_amount
@@ -150,6 +181,10 @@ def cancel_registration(
     if reg.status == RegistrationStatus.COMPLETED:
         raise HTTPException(status_code=400, detail="Completed registrations cannot be cancelled.")
     reg.status = RegistrationStatus.CANCELLED
+    for payment in _pending_payments(db, reg.id):
+        payment.status = PaymentStatus.FAILED
+        payment.confirmation_status = PaymentConfirmationStatus.REJECTED
+        payment.failure_reason = "Registration cancelled by the member."
     db.commit()
     db.refresh(reg)
     event_broker.publish("registration_updated", {"registration_id": str(reg.id)})

@@ -412,7 +412,15 @@ export const AdminMembershipRequests: React.FC = () => {
               <div><span className="text-muted">Phone:</span> <p className="text-white">{selected.customer_phone}</p></div>
               <div><span className="text-muted">Email:</span> <p className="text-white break-all">{selected.customer_email}</p></div>
               <div><span className="text-muted">Plan:</span> <p className="text-white font-semibold">{selected.plan_name_snapshot} ({selected.duration_days_snapshot}d)</p></div>
-              <div><span className="text-muted">Payable Amount:</span> <p className="text-accent font-bold">{formatINR(selected.final_amount)}</p></div>
+              <div>
+                <span className="text-muted">Payable Amount:</span>
+                <p className="text-accent font-bold">{formatINR(selected.final_amount)}</p>
+                {Number(selected.admission_fee_snapshot) > 0 && (
+                  <p className="text-[11px] text-muted tabular-nums">
+                    Plan {formatINR(selected.plan_price_snapshot)} + Admission {formatINR(selected.admission_fee_snapshot)}
+                  </p>
+                )}
+              </div>
               <div><span className="text-muted">Status:</span> <p className="text-white font-semibold">{STATUS_LABELS[selected.status]}</p></div>
               <div><span className="text-muted">UTR / Reference:</span> <p className="font-mono text-white">{selected.payment_reference || '—'}</p></div>
               <div><span className="text-muted">Membership #:</span> <p className="font-mono text-emerald-400">{selected.activated_membership_number || 'Not activated'}</p></div>

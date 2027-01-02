@@ -91,6 +91,8 @@ class User(Base, TimestampMixin):
     totp_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     totp_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Highest TOTP time-step already accepted (replay protection)
+    totp_last_counter: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     customer_profile: Mapped["CustomerProfile | None"] = relationship(
         back_populates="user", uselist=False, cascade="all, delete-orphan"
@@ -141,17 +143,23 @@ class MembershipPlan(Base, TimestampMixin):
     __table_args__ = (
         CheckConstraint("duration_days > 0", name="ck_plan_duration_positive"),
         CheckConstraint("original_price >= 0", name="ck_plan_original_price_nonneg"),
+        CheckConstraint("admission_fee >= 0", name="ck_plan_admission_fee_nonneg"),
         Index("ix_plans_active_archived", "is_active", "is_archived"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
     slug: Mapped[str] = mapped_column(String(140), unique=True, nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(60), default="GENERAL", nullable=False, index=True)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     duration_days: Mapped[int] = mapped_column(Integer, nullable=False)
     original_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     # Optional direct plan-level offer price (null means no direct plan offer)
     offer_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    # Optional one-time admission fee added to the payable total
+    admission_fee: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), nullable=False
+    )
     facilities: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     is_featured: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -222,6 +230,9 @@ class Registration(Base, TimestampMixin):
     plan_name_snapshot: Mapped[str] = mapped_column(String(120), nullable=False)
     duration_days_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
     original_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    admission_fee_snapshot: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), nullable=False
+    )
     discount_amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), default=Decimal("0.00"), nullable=False
     )
@@ -448,8 +459,9 @@ class CouponRedemption(Base):
     user_id: Mapped[UUID] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
     )
-    registration_id: Mapped[UUID] = mapped_column(
-        Uuid, ForeignKey("registrations.id", ondelete="RESTRICT"), nullable=False
+    # NULL for redemptions that come from a UPI payment request rather than a registration
+    registration_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("registrations.id", ondelete="RESTRICT"), nullable=True
     )
     discount_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     redeemed_at: Mapped[datetime] = mapped_column(
@@ -708,6 +720,9 @@ class MembershipRequest(Base, TimestampMixin):
     plan_name_snapshot: Mapped[str] = mapped_column(String(120), nullable=False)
     duration_days_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
     plan_price_snapshot: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    admission_fee_snapshot: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), nullable=False
+    )
     discount_snapshot: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), default=Decimal("0.00"), nullable=False
     )

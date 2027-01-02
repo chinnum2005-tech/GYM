@@ -1,3 +1,4 @@
+import re
 import secrets
 from uuid import uuid4
 
@@ -71,7 +72,9 @@ def _serialize_customer_profile(user: User, profile: CustomerProfile) -> Custome
     )
 
 
-def serialize_membership(m: Membership, include_history: bool = False) -> MembershipResponse:
+def serialize_membership(
+    m: Membership, include_history: bool = False, *, for_member: bool = False
+) -> MembershipResponse:
     user = m.user
     cust_name = user.customer_profile.full_name if (user and user.customer_profile) else None
     hist = []
@@ -82,7 +85,8 @@ def serialize_membership(m: Membership, include_history: bool = False) -> Member
                 previous_status=h.previous_status,
                 new_status=h.new_status,
                 action=h.action,
-                note=h.note,
+                # Members do not see which staff login approved them.
+                note=re.sub(r"Approved by \S+@\S+", "Approved", h.note) if (for_member and h.note) else h.note,
                 created_at=h.created_at,
             )
             for h in m.history
@@ -115,14 +119,16 @@ def serialize_membership(m: Membership, include_history: bool = False) -> Member
     )
 
 
-def serialize_payment(p: Payment, instructions: str | None = None) -> PaymentResponse:
+def serialize_payment(
+    p: Payment, instructions: str | None = None, *, for_member: bool = False
+) -> PaymentResponse:
     reg = p.registration
     mreq = p.membership_request
     conf_name = None
     if p.confirmed_by and p.confirmed_by.admin_profile:
         conf_name = p.confirmed_by.admin_profile.full_name
     elif p.confirmed_by:
-        conf_name = p.confirmed_by.email
+        conf_name = "MD Fitness" if for_member else p.confirmed_by.email
     cust_user = mreq.customer if mreq else None
     cust_name = (
         reg.full_name
@@ -151,7 +157,7 @@ def serialize_payment(p: Payment, instructions: str | None = None) -> PaymentRes
         gateway_order_id=p.gateway_order_id,
         gateway_payment_id=p.gateway_payment_id,
         offline_reference=p.offline_reference,
-        internal_notes=p.internal_notes,
+        internal_notes=None if for_member else p.internal_notes,
         confirmed_by_name=conf_name,
         paid_at=p.paid_at,
         refund_amount=p.refund_amount,
@@ -211,7 +217,7 @@ def get_my_memberships(user: User = Depends(require_customer), db: Session = Dep
         .where(Membership.user_id == user.id)
         .order_by(Membership.end_date.desc())
     ).all()
-    return [serialize_membership(m, include_history=True) for m in memberships]
+    return [serialize_membership(m, include_history=True, for_member=True) for m in memberships]
 
 
 @router.get("/me/payments", response_model=list[PaymentResponse])
@@ -221,7 +227,7 @@ def get_my_payments(user: User = Depends(require_customer), db: Session = Depend
         .where(Payment.user_id == user.id)
         .order_by(Payment.created_at.desc())
     ).all()
-    return [serialize_payment(p) for p in payments]
+    return [serialize_payment(p, for_member=True) for p in payments]
 
 
 @router.get("/me/registrations", response_model=list[RegistrationResponse])
@@ -251,8 +257,8 @@ def get_member_dashboard(
         select(Notification).where(Notification.user_id == user.id).order_by(Notification.created_at.desc()).limit(6)
     ).all()
     return {
-        "membership": serialize_membership(active, include_history=True).model_dump(mode="json"),
-        "recent_payments": [serialize_payment(p).model_dump(mode="json") for p in recent_payments],
+        "membership": serialize_membership(active, include_history=True, for_member=True).model_dump(mode="json"),
+        "recent_payments": [serialize_payment(p, for_member=True).model_dump(mode="json") for p in recent_payments],
         "notifications": [
             {
                 "id": str(n.id),
