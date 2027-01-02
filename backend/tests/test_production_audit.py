@@ -81,6 +81,11 @@ def test_production_config_rejects_insecure_defaults():
         REDIS_URL="redis://localhost:6379/0",
         DATABASE_URL="postgres://u:p@host:5432/db",
         CORS_ORIGINS="https://gym.example.com,https://admin.gym.example.com",
+        FILE_ENCRYPTION_KEY="f" * 44,
+        AWS_ENDPOINT_URL_S3="https://br-test.storage.c-1.ap-southeast-1.aws.neon.tech",
+        AWS_ACCESS_KEY_ID="nak_live_test",
+        AWS_SECRET_ACCESS_KEY="test-secret",
+        NEON_BUCKET_NAME="md-fitness-private",
     )
     assert ok.DATABASE_URL == "postgresql+psycopg2://u:p@host:5432/db"
     assert ok.CORS_ORIGINS == ["https://gym.example.com", "https://admin.gym.example.com"]

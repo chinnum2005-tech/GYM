@@ -1090,6 +1090,11 @@ def request_contact_change(
         if db.scalar(select(User).where(User.email == new_val, User.id != current_user.id)):
             raise HTTPException(status_code=409, detail="This email address is already registered.")
     else:
+        if not get_settings().sms_otp_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Mobile number verification via SMS is currently unavailable because SMS is not configured.",
+            )
         new_val = "".join(ch for ch in payload.new_value if ch.isdigit())
         if len(new_val) < 10 or len(new_val) > 15:
             raise HTTPException(status_code=400, detail="Enter a valid 10-15 digit mobile number.")

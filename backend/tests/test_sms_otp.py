@@ -145,6 +145,11 @@ def test_production_sms_settings_validation():
         ENFORCE_OWNER_2FA=True,
         SEED_OWNER_PASSWORD="VeryStrongOwnerPassword!99",
         SEED_STAFF_PASSWORD="VeryStrongStaffPassword!99",
+        FILE_ENCRYPTION_KEY="f" * 44,
+        AWS_ENDPOINT_URL_S3="https://br-test.storage.c-1.ap-southeast-1.aws.neon.tech",
+        AWS_ACCESS_KEY_ID="nak_live_test",
+        AWS_SECRET_ACCESS_KEY="test-secret",
+        NEON_BUCKET_NAME="md-fitness-private",
     )
     with pytest.raises(ValueError, match="SMS_TEMPLATE_ID"):
         Settings(**base, SMS_PROVIDER="msg91", SMS_API_KEY="k")
@@ -152,3 +157,39 @@ def test_production_sms_settings_validation():
         Settings(**base, SMS_PROVIDER="twilio", SMS_API_KEY="k")
     with pytest.raises(ValueError, match="SMS_PROVIDER"):
         Settings(**base, SMS_PROVIDER="unknown_provider", SMS_API_KEY="k")
+
+
+def test_phone_change_blocked_when_sms_provider_is_none(monkeypatch, client):
+    from tests.conftest import register_and_verify
+
+    monkeypatch.setenv("SMS_PROVIDER", "none")
+    monkeypatch.setenv("SMS_API_KEY", "")
+    _clear_settings_cache()
+    try:
+        pub = client.get("/api/v1/settings/public")
+        assert pub.status_code == 200
+        assert pub.json()["sms_otp_enabled"] is False
+
+        reg = register_and_verify(
+            client,
+            {
+                "full_name": "No SMS User",
+                "email": "nosms@example.com",
+                "phone": "9811113333",
+                "password": "MemberPass@123",
+            },
+        )
+        tok = reg.json()["access_token"]
+        r = client.post(
+            "/api/v1/auth/change-contact/request",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={
+                "contact_type": "phone",
+                "new_value": "9822224444",
+                "current_password": "MemberPass@123",
+            },
+        )
+        assert r.status_code == 503
+        assert "sms" in r.json()["detail"].lower()
+    finally:
+        _clear_settings_cache()

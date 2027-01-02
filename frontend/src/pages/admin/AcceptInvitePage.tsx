@@ -77,7 +77,7 @@ export const AcceptInvitePage: React.FC = () => {
               <p className="text-xs text-muted">
                 {!token ? 'No invitation token provided.' : extractErrorMessage(error, 'This link is invalid, expired, or already used.')}
               </p>
-              <Link to="/admin/login"><Button variant="secondary" size="sm">Go to Admin Login</Button></Link>
+              <Link to="/login"><Button variant="secondary" size="sm">Go to Sign In</Button></Link>
             </div>
           ) : isLoading || !invite ? (
             <LoadingScreen label="Verifying invitation token..." />

@@ -1,6 +1,5 @@
 import React from 'react'
 import { QRCodeCanvas } from 'qrcode.react'
-import { Dumbbell } from 'lucide-react'
 import type { Membership } from '../../types'
 import { formatDate } from '../../lib/format'
 import { StatusBadge } from '../ui'
@@ -20,9 +19,11 @@ export const MembershipCard: React.FC<Props> = ({ membership, gymName = 'MD Fitn
 
       <div className="relative flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="h-9 w-9 rounded-xl btn-primary-themed flex items-center justify-center shrink-0">
-            <Dumbbell className="h-4.5 w-4.5" />
-          </div>
+          <img
+            src="/logo.png"
+            alt={`${gymName} logo`}
+            className="h-10 w-10 rounded-full object-cover shrink-0 shadow-soft"
+          />
           <div>
             <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-accent">{gymName}</p>
             <h3 className="text-base sm:text-lg font-display font-bold text-fg leading-tight">

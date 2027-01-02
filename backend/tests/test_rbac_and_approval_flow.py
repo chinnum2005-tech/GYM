@@ -7,12 +7,14 @@ from app.models.entities import MembershipPlan
 from app.models.enums import MembershipRequestStatus
 from tests.conftest import login_token
 
-_VALID_PNG = (
-    b"\x89PNG\r\n\x1a\n"
-    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
-    b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
-    b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+def _make_valid_png() -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (255, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_VALID_PNG = _make_valid_png()
 
 
 def test_scenarios_a_and_b_owner_invite_and_live_permission_revocation(client):

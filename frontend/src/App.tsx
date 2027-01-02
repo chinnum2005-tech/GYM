@@ -22,8 +22,6 @@ import { NotificationsPage } from './pages/customer/NotificationsPage'
 import { VerifyMembershipPage } from './pages/customer/VerifyMembershipPage'
 import { SecurityPage } from './pages/shared/SecurityPage'
 
-import { AdminLoginPage } from './pages/admin/AdminLoginPage'
-import { AcceptInvitePage } from './pages/admin/AcceptInvitePage'
 import { AdminDashboard } from './pages/admin/AdminDashboard'
 import { AdminMembershipRequests } from './pages/admin/AdminMembershipRequests'
 import { AdminCustomers } from './pages/admin/AdminCustomers'
@@ -34,7 +32,6 @@ import { AdminRegistrations } from './pages/admin/AdminRegistrations'
 import { AdminMemberships } from './pages/admin/AdminMemberships'
 import { AdminReports } from './pages/admin/AdminReports'
 import { AdminNotifications } from './pages/admin/AdminNotifications'
-import { AdminStaff } from './pages/admin/AdminStaff'
 import { AdminAuditLogs } from './pages/admin/AdminAuditLogs'
 import { AdminSettings } from './pages/admin/AdminSettings'
 
@@ -60,7 +57,7 @@ const RequireAdmin: React.FC<{ permission?: string; ownerOnly?: boolean; childre
 }) => {
   const { isAuthenticated, isAdminOrStaff, isOwner, hasPermission, loading } = useAuth()
   if (loading) return <LoadingScreen label="Checking permissions..." />
-  if (!isAuthenticated || !isAdminOrStaff) return <Navigate to="/admin/login" replace />
+  if (!isAuthenticated || !isAdminOrStaff) return <Navigate to="/login" replace />
   if ((ownerOnly && !isOwner) || (permission && !hasPermission(permission))) {
     return (
       <Card className="p-8 text-center max-w-md mx-auto mt-16 space-y-2">
@@ -79,9 +76,8 @@ export const App: React.FC = () => {
 
   return (
     <Routes>
-      {/* Public QR verification & Staff invitation acceptance */}
+      {/* Public QR verification (staff invites hidden while only owner & member roles are active) */}
       <Route path="/verify/:code" element={<VerifyMembershipPage />} />
-      <Route path="/staff/accept-invite" element={<AcceptInvitePage />} />
 
       {/* Public Customer Portal */}
       <Route element={<CustomerLayout />}>
@@ -130,8 +126,8 @@ export const App: React.FC = () => {
         />
       </Route>
 
-      {/* Separate Admin Portal Auth */}
-      <Route path="/admin/login" element={<AdminLoginPage />} />
+      {/* Unified sign-in: redirect legacy /admin/login to /login */}
+      <Route path="/admin/login" element={<Navigate to="/login" replace />} />
 
       {/* Protected Admin & Staff Portal with Granular Permission Enforcement */}
       <Route
@@ -222,14 +218,7 @@ export const App: React.FC = () => {
             </RequireAdmin>
           }
         />
-        <Route
-          path="staff"
-          element={
-            <RequireAdmin ownerOnly>
-              <AdminStaff />
-            </RequireAdmin>
-          }
-        />
+        <Route path="staff" element={<Navigate to="/admin" replace />} />
         <Route
           path="audit-logs"
           element={

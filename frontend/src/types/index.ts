@@ -254,6 +254,7 @@ export interface GymSettings {
   upi_payee_name: string | null
   upi_qr_configured: boolean
   upi_qr_updated_at: string | null
+  sms_otp_enabled?: boolean
 }
 
 export interface NotificationItem {

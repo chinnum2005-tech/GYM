@@ -16,7 +16,6 @@ import {
   Menu,
   Settings,
   ShieldAlert,
-  UserCog,
   Users,
   X,
 } from 'lucide-react'
@@ -107,15 +106,11 @@ export const AdminLayout: React.FC = () => {
     { to: '/admin/coupons', label: 'Discounts', icon: BadgePercent, permission: 'manage_discounts' },
     { to: '/admin/reports', label: 'Reports', icon: BarChart3, permission: 'view_reports' },
     { to: '/admin/notifications', label: 'Announcements', icon: Bell, permission: 'send_notifications' },
-    { to: '/admin/staff', label: 'Staff & Roles', icon: UserCog, permission: 'manage_staff' },
     { to: '/admin/audit-logs', label: 'Audit Logs', icon: ShieldAlert, permission: 'view_audit_logs' },
     { to: '/admin/settings', label: 'Gym Settings', icon: Settings, permission: 'manage_gym_settings' },
   ]
 
-  const navItems = allNavItems.filter((item) => {
-    if (item.to === '/admin/staff') return isOwner
-    return hasPermission(item.permission)
-  })
+  const navItems = allNavItems.filter((item) => hasPermission(item.permission))
 
   return (
     <div className="min-h-screen text-fg flex">
@@ -126,7 +121,7 @@ export const AdminLayout: React.FC = () => {
       >
         <div className="h-16 px-5 flex items-center justify-between border-b border-line shrink-0">
           <Link to="/admin" onClick={() => setMobileOpen(false)}>
-            <Logo name={gym?.gym_name || 'MD Fitness'} subtitle={isOwner ? 'Owner Console' : 'Staff Console'} size="sm" />
+            <Logo name={gym?.gym_name || 'MD Fitness'} subtitle={isOwner ? 'Owner Console' : 'Staff Console'} src={gym?.logo_url} size="sm" />
           </Link>
           <IconButton label="Close sidebar" className="lg:hidden" size="sm" onClick={() => setMobileOpen(false)}>
             <X className="h-4 w-4" />
@@ -199,7 +194,7 @@ export const AdminLayout: React.FC = () => {
             className="w-full"
             onClick={async () => {
               await logout()
-              navigate('/admin/login')
+              navigate('/login')
             }}
           >
             <LogOut className="h-3.5 w-3.5" /> Sign Out

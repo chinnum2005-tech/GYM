@@ -35,7 +35,7 @@ export const CustomerLayout: React.FC = () => {
       <header className="sticky top-0 z-40 border-b border-line/80 bg-surface/75 backdrop-blur-xl transition-colors duration-200">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <Link to="/" className="shrink-0">
-            <Logo name={gym?.gym_name || 'MD Fitness'} size="sm" />
+            <Logo name={gym?.gym_name || 'MD Fitness'} src={gym?.logo_url} size="sm" />
           </Link>
 
           <nav className="hidden md:flex items-center gap-1 rounded-2xl bg-surface-2/60 border border-line/70 p-1 text-sm font-medium text-muted">
@@ -150,7 +150,7 @@ export const CustomerLayout: React.FC = () => {
       <footer className="theme-footer border-t border-line py-14 transition-colors duration-200">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 md:grid-cols-3 gap-10">
           <div className="space-y-3">
-            <Logo name={gym?.gym_name || 'MD Fitness'} subtitle={gym?.city || ''} size="sm" />
+            <Logo name={gym?.gym_name || 'MD Fitness'} subtitle={gym?.city || ''} src={gym?.logo_url} size="sm" />
             <p className="text-sm text-muted max-w-xs leading-relaxed">
               {gym?.tagline || 'Train Hard. Live Strong.'}
             </p>
@@ -165,9 +165,8 @@ export const CustomerLayout: React.FC = () => {
             <p className="text-fg font-display font-bold mb-2.5">Quick Links</p>
             <div className="flex flex-col gap-2">
               <Link to="/plans" className="hover:text-accent transition-colors w-fit">Membership Plans</Link>
-              <Link to="/login" className="hover:text-accent transition-colors w-fit">Member Login</Link>
+              <Link to="/login" className="hover:text-accent transition-colors w-fit">Sign In</Link>
               <Link to="/register" className="hover:text-accent transition-colors w-fit">New Registration</Link>
-              <Link to="/admin/login" className="hover:text-accent transition-colors w-fit">Staff / Admin Portal</Link>
             </div>
           </div>
         </div>
@@ -216,7 +215,7 @@ export const CustomerDashLayout: React.FC = () => {
       >
         <div className="h-16 px-5 flex items-center justify-between border-b border-line shrink-0">
           <Link to="/" onClick={() => setMobileOpen(false)}>
-            <Logo name={gym?.gym_name || 'MD Fitness'} subtitle="Member Portal" size="sm" />
+            <Logo name={gym?.gym_name || 'MD Fitness'} subtitle="Member Portal" src={gym?.logo_url} size="sm" />
           </Link>
           <IconButton label="Close sidebar" className="lg:hidden" size="sm" onClick={() => setMobileOpen(false)}>
             <X className="h-4 w-4" />

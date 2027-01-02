@@ -1,16 +1,19 @@
 import React, { useEffect, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { CheckCircle2, Eye, EyeOff, MailCheck } from 'lucide-react'
+import { CheckCircle2, Copy, Eye, EyeOff, KeyRound, MailCheck, ShieldCheck } from 'lucide-react'
+import { QRCodeCanvas } from 'qrcode.react'
 import axios from 'axios'
 import { api, extractErrorMessage } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
 import { Button, Card, Input } from '../../components/ui'
+import { Logo } from '../../components/brand/Logo'
+import type { AuthResponse, TwoFactorEnableResponse, TwoFactorEnrollResponse, UserSummary } from '../../types'
 
-type Mode = 'login' | 'register' | 'verify_email' | 'forgot'
+type Mode = 'login' | 'register' | 'verify_email' | 'forgot' | 'verify_2fa' | 'enroll_2fa' | 'recovery_codes'
 
 export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ initialMode = 'login' }) => {
-  const { login, register } = useAuth()
+  const { login, completeAuth, register } = useAuth()
   const toast = useToast()
   const navigate = useNavigate()
   const [params] = useSearchParams()
@@ -27,6 +30,13 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
   const [password, setPassword] = useState('')
   const [showPw, setShowPw] = useState(false)
   const [needsVerifyPrompt, setNeedsVerifyPrompt] = useState(false)
+
+  // Mandatory 2FA (Owner & any 2FA-enabled account)
+  const [challengeToken, setChallengeToken] = useState('')
+  const [twoFactorCode, setTwoFactorCode] = useState('')
+  const [enrollData, setEnrollData] = useState<TwoFactorEnrollResponse | null>(null)
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([])
+  const [pendingAuth, setPendingAuth] = useState<AuthResponse | null>(null)
 
   // Register
   const [fullName, setFullName] = useState('')
@@ -62,19 +72,42 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
     return () => window.clearInterval(timer)
   }, [resendCooldown])
 
+  const redirectAfterAuth = (user?: UserSummary | null) => {
+    if (user?.role === 'OWNER' || user?.role === 'STAFF') {
+      navigate('/admin', { replace: true })
+      return
+    }
+    if (rawRedirect !== '/dashboard') {
+      navigate(redirectTo)
+    } else {
+      navigate(user?.has_active_membership ? '/dashboard' : '/application-status')
+    }
+  }
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
     setNeedsVerifyPrompt(false)
     setVerifiedNotice(null)
     setLoading(true)
     try {
-      const res = await login(identifier, password, 'customer')
-      toast.success('Welcome back!')
-      if (rawRedirect !== '/dashboard') {
-        navigate(redirectTo)
-      } else {
-        navigate(res.user?.has_active_membership ? '/dashboard' : '/application-status')
+      const res = await login(identifier, password)
+      if (res.requires_2fa && res.challenge_token) {
+        setChallengeToken(res.challenge_token)
+        setTwoFactorCode('')
+        if (res.enrollment_required) {
+          const { data } = await api.post<TwoFactorEnrollResponse>('/auth/2fa/enroll', {
+            challenge_token: res.challenge_token,
+          })
+          setEnrollData(data)
+          setMode('enroll_2fa')
+          toast.info('Mandatory 2FA setup required for your account.')
+        } else {
+          setMode('verify_2fa')
+        }
+        return
       }
+      toast.success('Welcome back!')
+      redirectAfterAuth(res.user)
     } catch (err) {
       if (axios.isAxiosError(err) && err.response?.status === 403) {
         const detail = extractErrorMessage(err)
@@ -89,6 +122,57 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
     } finally {
       setLoading(false)
     }
+  }
+
+  const handleVerify2FA = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setLoading(true)
+    try {
+      const { data } = await api.post<AuthResponse>('/auth/2fa/verify', {
+        challenge_token: challengeToken,
+        code: twoFactorCode.trim(),
+      })
+      const user = completeAuth(data)
+      toast.success('2FA verified. Welcome back!')
+      redirectAfterAuth(user)
+    } catch (err) {
+      toast.error(extractErrorMessage(err, 'Invalid authenticator or recovery code.'))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleEnable2FA = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setLoading(true)
+    try {
+      const { data } = await api.post<TwoFactorEnableResponse>('/auth/2fa/enable', {
+        challenge_token: challengeToken,
+        code: twoFactorCode.trim(),
+      })
+      setRecoveryCodes(data.recovery_codes)
+      setPendingAuth(data.auth || null)
+      setMode('recovery_codes')
+      toast.success('Two-factor authentication enabled!')
+    } catch (err) {
+      toast.error(extractErrorMessage(err, 'Invalid authenticator code.'))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const finishEnrollment = () => {
+    if (pendingAuth) {
+      const user = completeAuth(pendingAuth)
+      redirectAfterAuth(user)
+    } else {
+      setMode('login')
+    }
+  }
+
+  const copyRecoveryCodes = () => {
+    navigator.clipboard.writeText(recoveryCodes.join('\n'))
+    toast.success('Recovery codes copied to clipboard.')
   }
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -187,23 +271,38 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
   return (
     <div className="min-h-[75vh] flex items-center justify-center px-4 py-16">
       <div className="w-full max-w-md space-y-6">
+        <div className="flex justify-center">
+          <Logo name="MD Fitness" subtitle="Membership Portal" size="md" />
+        </div>
         <div className="text-center">
           <h1 className="text-3xl font-display font-bold text-white">
             {mode === 'login'
-              ? 'Member Sign In'
+              ? 'Sign In'
               : mode === 'register'
               ? 'Create Your Account'
               : mode === 'verify_email'
               ? 'Verify Your Email'
+              : mode === 'verify_2fa'
+              ? 'Two-Factor Verification'
+              : mode === 'enroll_2fa'
+              ? 'Set Up Mandatory 2FA'
+              : mode === 'recovery_codes'
+              ? 'Save Recovery Codes'
               : 'Reset Password'}
           </h1>
           <p className="text-sm text-muted mt-1.5">
             {mode === 'login'
-              ? 'Access your membership card, renewals, and receipts.'
+              ? 'Sign in with your account email or mobile number.'
               : mode === 'register'
               ? 'Register with your email and mobile number to get started.'
               : mode === 'verify_email'
               ? 'Enter the 6-digit code sent to your email to activate your account.'
+              : mode === 'verify_2fa'
+              ? 'Enter the 6-digit code from your authenticator app or a recovery code.'
+              : mode === 'enroll_2fa'
+              ? 'Scan the QR code with your authenticator app to protect your owner account.'
+              : mode === 'recovery_codes'
+              ? 'Store these single-use recovery codes somewhere safe.'
               : 'Enter your email and we will send a single-use reset link.'}
           </p>
         </div>
@@ -466,14 +565,92 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
               )}
             </div>
           )}
-        </Card>
 
-        <p className="text-center text-xs text-muted">
-          Gym staff or owner?{' '}
-          <Link to="/admin/login" className="text-accent hover:underline">
-            Open Admin Portal
-          </Link>
-        </p>
+          {mode === 'verify_2fa' && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-xs text-accent font-semibold uppercase tracking-wider">
+                <KeyRound className="h-4 w-4" /> Authenticator Verification
+              </div>
+              <form onSubmit={handleVerify2FA} className="space-y-4">
+                <Input
+                  label="Authenticator / Recovery Code"
+                  placeholder="123456 or ABCD-EFGH"
+                  value={twoFactorCode}
+                  onChange={(e) => setTwoFactorCode(e.target.value)}
+                  autoFocus
+                  required
+                />
+                <Button type="submit" className="w-full" size="lg" loading={loading}>
+                  Verify &amp; Continue
+                </Button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('login')
+                    setTwoFactorCode('')
+                  }}
+                  className="w-full text-xs text-muted hover:text-white transition-colors"
+                >
+                  Back to sign in
+                </button>
+              </form>
+            </div>
+          )}
+
+          {mode === 'enroll_2fa' && enrollData && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-xs text-accent font-semibold uppercase tracking-wider">
+                <ShieldCheck className="h-4 w-4" /> Mandatory 2FA Setup
+              </div>
+              <p className="text-xs text-muted">
+                Scan this QR code with Google Authenticator, Authy, or 1Password, then enter the 6-digit code to activate 2FA.
+              </p>
+              <div className="bg-white rounded-xl p-4 flex justify-center">
+                <QRCodeCanvas value={enrollData.otpauth_uri} size={180} />
+              </div>
+              <div className="rounded-lg bg-obsidian/80 border border-line p-3 text-center">
+                <p className="text-[10px] uppercase text-muted tracking-wider mb-1">Manual Setup Key</p>
+                <p className="font-mono text-xs text-accent break-all select-all">{enrollData.secret}</p>
+              </div>
+              <form onSubmit={handleEnable2FA} className="space-y-3">
+                <Input
+                  label="6-Digit Authenticator Code"
+                  placeholder="123456"
+                  value={twoFactorCode}
+                  onChange={(e) => setTwoFactorCode(e.target.value)}
+                  required
+                />
+                <Button type="submit" className="w-full" size="lg" loading={loading}>
+                  Activate 2FA &amp; Sign In
+                </Button>
+              </form>
+            </div>
+          )}
+
+          {mode === 'recovery_codes' && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-xs text-emerald-400 font-semibold uppercase tracking-wider">
+                <ShieldCheck className="h-4 w-4" /> Save Recovery Codes
+              </div>
+              <p className="text-xs text-muted">
+                These single-use codes are shown <strong className="text-white">only once</strong>. Store them securely offline in case you lose access to your authenticator app.
+              </p>
+              <div className="grid grid-cols-2 gap-2 rounded-xl bg-obsidian border border-line p-3 font-mono text-xs text-white">
+                {recoveryCodes.map((code) => (
+                  <div key={code} className="px-2 py-1 rounded bg-surface border border-line text-center">
+                    {code}
+                  </div>
+                ))}
+              </div>
+              <Button variant="secondary" className="w-full" onClick={copyRecoveryCodes}>
+                <Copy className="h-4 w-4" /> Copy All Codes
+              </Button>
+              <Button className="w-full" size="lg" onClick={finishEnrollment}>
+                I Saved My Codes — Continue
+              </Button>
+            </div>
+          )}
+        </Card>
       </div>
     </div>
   )

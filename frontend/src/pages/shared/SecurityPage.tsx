@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
+import { usePublicSettings } from '../../lib/hooks'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
 import { formatDateTime } from '../../lib/format'
@@ -26,7 +27,9 @@ interface ContactChangeReqResponse {
 }
 
 export const SecurityPage: React.FC = () => {
-  const { user, isOwner, isAdminOrStaff, completeAuth, refreshUser, logoutAll } = useAuth()
+  const { user, isOwner, completeAuth, refreshUser, logoutAll } = useAuth()
+  const { data: gym } = usePublicSettings()
+  const smsOtpEnabled = Boolean(gym?.sms_otp_enabled)
   const toast = useToast()
   const qc = useQueryClient()
   const navigate = useNavigate()
@@ -80,10 +83,12 @@ export const SecurityPage: React.FC = () => {
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
 
+  const effectiveContactType: 'email' | 'phone' = smsOtpEnabled ? contactType : 'email'
+
   const requestContactMut = useMutation({
     mutationFn: async () => {
       const { data } = await api.post<ContactChangeReqResponse>('/auth/change-contact/request', {
-        contact_type: contactType,
+        contact_type: effectiveContactType,
         new_value: newContactValue.trim(),
         current_password: contactPassword,
         totp_code: isOwner && user?.totp_enabled ? contactTotp.trim() : undefined,
@@ -119,7 +124,7 @@ export const SecurityPage: React.FC = () => {
       setContactTotp('')
       await refreshUser()
       qc.invalidateQueries({ queryKey: ['my-profile'] })
-      toast.success(`Your ${contactType} has been updated and verified.`)
+      toast.success(`Your ${effectiveContactType} has been updated and verified.`)
     },
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
@@ -153,7 +158,7 @@ export const SecurityPage: React.FC = () => {
   const handleLogoutAll = async () => {
     if (!window.confirm('Sign out from all active devices including this one?')) return
     await logoutAll()
-    navigate(isAdminOrStaff ? '/admin/login' : '/login')
+    navigate('/login')
   }
 
   return (
@@ -218,10 +223,16 @@ export const SecurityPage: React.FC = () => {
         <div className="flex items-center gap-2.5">
           <Mail className="h-5 w-5 text-accent" />
           <div>
-            <h2 className="text-base font-display font-semibold text-white">Change Email or Mobile Number</h2>
+            <h2 className="text-base font-display font-semibold text-white">
+              {smsOtpEnabled ? 'Change Email or Mobile Number' : 'Change Email Address'}
+            </h2>
             <p className="text-xs text-muted">
-              Current email: <strong className="text-white/90">{user?.email}</strong> • Current mobile:{' '}
-              <strong className="text-white/90">{user?.phone}</strong>
+              Current email: <strong className="text-white/90">{user?.email}</strong>
+              {smsOtpEnabled && (
+                <>
+                  {' '}• Current mobile: <strong className="text-white/90">{user?.phone}</strong>
+                </>
+              )}
             </p>
           </div>
         </div>
@@ -235,21 +246,23 @@ export const SecurityPage: React.FC = () => {
             }}
           >
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <Select
-                label="What would you like to change?"
-                value={contactType}
-                onChange={(e) => {
-                  setContactType(e.target.value as 'email' | 'phone')
-                  setNewContactValue('')
-                }}
-              >
-                <option value="email">Email Address</option>
-                <option value="phone">Mobile Number</option>
-              </Select>
+              {smsOtpEnabled && (
+                <Select
+                  label="What would you like to change?"
+                  value={contactType}
+                  onChange={(e) => {
+                    setContactType(e.target.value as 'email' | 'phone')
+                    setNewContactValue('')
+                  }}
+                >
+                  <option value="email">Email Address</option>
+                  <option value="phone">Mobile Number</option>
+                </Select>
+              )}
               <Input
-                label={contactType === 'email' ? 'New Email Address' : 'New Mobile Number'}
-                type={contactType === 'email' ? 'email' : 'tel'}
-                placeholder={contactType === 'email' ? 'you@example.com' : '9876543210'}
+                label={effectiveContactType === 'email' ? 'New Email Address' : 'New Mobile Number'}
+                type={effectiveContactType === 'email' ? 'email' : 'tel'}
+                placeholder={effectiveContactType === 'email' ? 'you@example.com' : '9876543210'}
                 value={newContactValue}
                 onChange={(e) => setNewContactValue(e.target.value)}
                 required

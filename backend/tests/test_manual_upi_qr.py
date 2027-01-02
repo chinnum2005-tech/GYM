@@ -9,13 +9,14 @@ from app.models.entities import AuditLog, Membership, MembershipPlan, Payment, P
 from app.models.enums import MembershipRequestStatus, PaymentMethod, PaymentStatus
 from tests.conftest import login_token
 
-# Minimal valid 1x1 PNG image bytes
-_VALID_PNG = (
-    b"\x89PNG\r\n\x1a\n"
-    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
-    b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
-    b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+def _make_valid_png() -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (255, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_VALID_PNG = _make_valid_png()
 
 
 def _register(client, name: str, email: str, phone: str) -> dict:
@@ -155,7 +156,7 @@ def test_full_manual_upi_qr_lifecycle_and_security(client, db_session):
     assert client.get(f"/api/v1/membership-requests/{req_id}", headers=bh).status_code == 403
     # Owner CAN view screenshot
     shot = client.get(f"/api/v1/membership-requests/{req_id}/screenshot", headers=oh)
-    assert shot.status_code == 200 and shot.headers["content-type"] == "image/png"
+    assert shot.status_code == 200 and shot.headers["content-type"] == "image/webp"
     assert shot.headers["x-content-type-options"] == "nosniff"
 
     # 5. Unauthorized staff & member CANNOT approve

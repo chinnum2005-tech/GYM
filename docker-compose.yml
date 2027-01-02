@@ -16,16 +16,37 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   backend:
     build: ./backend
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     env_file:
       - ./backend/.env
     environment:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-gym_user}:${POSTGRES_PASSWORD:-gym_pass}@db:5432/${POSTGRES_DB:-gym_db}
+      REDIS_URL: redis://redis:6379/0
+      SMTP_PORT: ${SMTP_PORT:-2525}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+    volumes:
+      - uploads_data:/app/uploads
     ports:
       - "8000:8000"
 
@@ -39,3 +60,5 @@ services:
 
 volumes:
   pg_data:
+  redis_data:
+  uploads_data:

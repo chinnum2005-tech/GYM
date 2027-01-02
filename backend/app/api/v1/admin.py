@@ -1755,6 +1755,7 @@ def admin_get_settings(
         upi_payee_name=gs.upi_payee_name or gs.gym_name,
         upi_qr_configured=bool(gs.upi_qr_image_path),
         upi_qr_updated_at=gs.upi_qr_updated_at,
+        sms_otp_enabled=get_settings().sms_otp_enabled,
     )
 
 

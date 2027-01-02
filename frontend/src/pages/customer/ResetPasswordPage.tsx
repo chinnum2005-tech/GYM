@@ -133,11 +133,8 @@ export const ResetPasswordPage: React.FC = () => {
                 </p>
               </div>
               <Button className="w-full" size="lg" onClick={() => navigate('/login')}>
-                Member Sign In
+                Sign In
               </Button>
-              <Link to="/admin/login" className="block text-xs text-muted hover:text-accent transition-colors pt-1">
-                Staff or Owner? Go to Admin Sign In →
-              </Link>
             </div>
           )}
         </Card>

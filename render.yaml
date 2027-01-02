@@ -1,18 +1,13 @@
-databases:
-  - name: apex-iron-db
-    databaseName: gym_db
-    user: gym_user
-    # NOTE: Upgrade from 'free' to a paid plan before public launch (free DB expires in 30 days & lacks backups/PITR).
-    plan: free
-
 services:
   # ---------------------------------------------------------------------------
-  # FastAPI Backend + PostgreSQL + SSE Live Sync
+  # FastAPI Backend (uses existing Neon PostgreSQL via DATABASE_URL) + SSE Sync
   # ---------------------------------------------------------------------------
   - type: web
-    name: apex-iron-api
+    name: md-fitness-api
     runtime: python
     rootDir: backend
+    # NOTE: Free plan sleeps after inactivity & has an ephemeral disk.
+    # For always-on uptime or persistent local disk, upgrade to Starter ($7/mo).
     plan: free
     buildCommand: pip install --upgrade pip && pip install -r requirements.txt
     startCommand: alembic upgrade head && python -m app.services.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT
@@ -31,7 +26,7 @@ services:
       - key: COOKIE_SECURE
         value: "true"
       # Cross-site Render origins (*.onrender.com) require SameSite=none with Secure=true.
-      # Switch to 'lax' when using a shared custom root domain (e.g. www.gym.com + api.gym.com).
+      # Switch to 'lax' when using a shared custom root domain (e.g. www.mdfitness.in + api.mdfitness.in).
       - key: COOKIE_SAMESITE
         value: "none"
       - key: ENFORCE_OWNER_2FA
@@ -42,47 +37,69 @@ services:
         value: "md-fitness-clients"
       - key: OTP_DEV_LOG_ONLY
         value: "false"
+      - key: OTP_HMAC_SECRET
+        generateValue: true
       - key: DISTRIBUTED_RATE_LIMITING
         value: "true"
       - key: REDIS_URL
         sync: false
       - key: SECRET_KEY
         generateValue: true
+      # Existing Neon PostgreSQL connection string (set in Render Dashboard -> Environment)
       - key: DATABASE_URL
-        fromDatabase:
-          name: apex-iron-db
-          property: connectionString
+        sync: false
       - key: FRONTEND_BASE_URL
-        value: "https://apex-iron-web.onrender.com"
+        value: "https://md-fitness-web.onrender.com"
+      - key: APP_URL
+        value: "https://md-fitness-web.onrender.com"
       - key: CORS_ORIGINS
-        value: '["https://apex-iron-web.onrender.com"]'
+        value: '["https://md-fitness-web.onrender.com"]'
       - key: SEED_OWNER_EMAIL
         value: "owner@mdfitness.gym"
       - key: SEED_OWNER_PHONE
         value: "9000000001"
       - key: SEED_OWNER_PASSWORD
         sync: false
-      - key: SEED_STAFF_EMAIL
-        value: "staff@mdfitness.gym"
-      - key: SEED_STAFF_PHONE
-        value: "9000000002"
-      - key: SEED_STAFF_PASSWORD
-        sync: false
-      # Optional SMTP email notifications (set in Render Dashboard -> Environment)
+      # Brevo SMTP (port 2525 with STARTTLS — recommended for cloud hosts blocking 587)
       - key: SMTP_HOST
+        value: "smtp-relay.brevo.com"
+      - key: SMTP_PORT
+        value: "2525"
+      - key: SMTP_USE_TLS
+        value: "true"
+      - key: SMTP_USER
         sync: false
-      - key: SMTP_USERNAME
+      - key: SMTP_KEY
         sync: false
-      - key: SMTP_PASSWORD
+      - key: SENDER_EMAIL
         sync: false
-      - key: SMTP_FROM_EMAIL
+      # SMS OTP provider (keep 'none' until an SMS gateway is configured)
+      - key: SMS_PROVIDER
+        value: "none"
+      - key: SMS_API_KEY
         sync: false
+      # Neon Object Storage (S3-compatible private bucket) + dedicated encryption key
+      # NO fallback to SECRET_KEY in production. Store all values in Render Dashboard only.
+      - key: FILE_ENCRYPTION_KEY
+        sync: false
+      - key: AWS_ENDPOINT_URL_S3
+        sync: false
+      - key: AWS_REGION
+        value: "ap-southeast-1"
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: NEON_BUCKET_NAME
+        sync: false
+      - key: SCREENSHOT_RETENTION_DAYS
+        value: "90"
 
   # ---------------------------------------------------------------------------
   # React + Vite Frontend (Customer Portal + Admin Portal)
   # ---------------------------------------------------------------------------
   - type: web
-    name: apex-iron-web
+    name: md-fitness-web
     runtime: static
     rootDir: frontend
     buildCommand: npm ci && npm run build
@@ -91,7 +108,7 @@ services:
       - key: NODE_VERSION
         value: "20"
       - key: VITE_API_BASE_URL
-        value: "https://apex-iron-api.onrender.com/api/v1"
+        value: "https://md-fitness-api.onrender.com/api/v1"
     routes:
       - type: rewrite
         source: /*

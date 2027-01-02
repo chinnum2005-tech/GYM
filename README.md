@@ -45,10 +45,7 @@ All monetary fields use `NUMERIC(12,2)` (never floats), IDs use `UUID`, and time
 
 ### 1. Backend (FastAPI)
 
-> **Note:** `backend/.env` is currently set to `sqlite:///./gym_dev.db` strictly because PostgreSQL was not installed on this local Windows machine. For PostgreSQL (recommended for staging/production), start Postgres or `docker compose up -d db` and set:
-> ```env
-> DATABASE_URL=postgresql+psycopg2://gym_user:gym_pass@localhost:5432/gym_db
-> ```
+> **Note:** Configure `DATABASE_URL` in `backend/.env` with your Neon PostgreSQL connection string (or local Postgres via `docker compose up -d db redis`).
 
 ```powershell
 cd backend
@@ -96,10 +93,12 @@ Copy `backend/.env.example` to `backend/.env`:
   - No online payment gateway or API keys are required. Upload the gym owner's UPI QR code inside **Admin Portal → Gym Settings**.
 - **Redis (Distributed Rate Limiting):**
   - `REDIS_URL` — Required in production when `DISTRIBUTED_RATE_LIMITING=true`.
-- **Email (SMTP):**
-  - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_USE_TLS`
+- **Email (Brevo SMTP — port 2525 with STARTTLS):**
+  - `SMTP_HOST` (`smtp-relay.brevo.com`), `SMTP_PORT` (`2525`), `SMTP_USE_TLS` (`true`), `SMTP_USER`, `SMTP_KEY`, `SENDER_EMAIL`
+  - `APP_URL` — Canonical frontend URL used in email verification & password reset links
 - **OTP / SMS:**
-  - In development (`ENVIRONMENT=development` and `OTP_DEV_LOG_ONLY=true`), OTPs are logged and returned as a dev hint for testing. Set `OTP_DEV_LOG_ONLY=false` and configure `SMS_PROVIDER` + `SMS_API_KEY` in production.
+  - `OTP_HMAC_SECRET` — Dedicated HMAC secret for OTP hashing
+  - In development (`ENVIRONMENT=development` and `OTP_DEV_LOG_ONLY=true`), OTPs are logged and returned as a dev hint for testing. Set `OTP_DEV_LOG_ONLY=false` and configure `SMS_PROVIDER` + `SMS_API_KEY` (`fast2sms`, `msg91`, or `twilio`) to enable mobile SMS OTPs. While `SMS_PROVIDER=none`, mobile number change is hidden in the UI and blocked by the backend.
 - **Security:**
   - Generate a strong `SECRET_KEY`: `python -c "import secrets; print(secrets.token_urlsafe(64))"`
   - Set `COOKIE_SECURE=true` behind HTTPS.
@@ -112,14 +111,13 @@ Copy `backend/.env.example` to `backend/.env`:
 
 1. Push this repository to GitHub (the repo already includes [render.yaml](render.yaml)).
 2. Go to [dashboard.render.com](https://dashboard.render.com) → **New +** → **Blueprint** → connect your GitHub repository.
-3. Render automatically provisions:
-   - **`apex-iron-db`** — Managed PostgreSQL database
-   - **`apex-iron-api`** — FastAPI backend (Python 3.11.9, runs `alembic upgrade head && python -m app.services.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT`)
-   - **`apex-iron-web`** — Static React + Vite frontend with SPA rewrite (`/* -> /index.html`)
-4. Enter values for the prompted secret env vars on `apex-iron-api` (`SEED_OWNER_PASSWORD`, `SEED_STAFF_PASSWORD`, `REDIS_URL`, and optional `SMTP_*` keys).
-5. If Render assigns suffixed URLs (e.g. `apex-iron-api-xxxx.onrender.com`), update:
-   - `VITE_API_BASE_URL` on `apex-iron-web` → `https://<your-api-url>/api/v1` (then trigger a manual redeploy of `apex-iron-web`)
-   - `FRONTEND_BASE_URL` and `CORS_ORIGINS` on `apex-iron-api` → `https://<your-web-url>`
+3. Render provisions:
+   - **`md-fitness-api`** — FastAPI backend (Python 3.11.9, connects to your existing **Neon PostgreSQL** via `DATABASE_URL`, runs `alembic upgrade head && python -m app.services.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT`)
+   - **`md-fitness-web`** — Static React + Vite frontend with SPA rewrite (`/* -> /index.html`)
+4. Enter values for the prompted secret env vars on `md-fitness-api` (`DATABASE_URL`, `REDIS_URL`, `SEED_OWNER_PASSWORD`, `SEED_STAFF_PASSWORD`, `SMTP_USER`, `SMTP_KEY`, `SENDER_EMAIL`, and optional `SMS_API_KEY`).
+5. If Render assigns suffixed URLs (e.g. `md-fitness-api-xxxx.onrender.com`), update:
+   - `VITE_API_BASE_URL` on `md-fitness-web` → `https://<your-api-url>/api/v1` (then trigger a manual redeploy of `md-fitness-web`)
+   - `FRONTEND_BASE_URL`, `APP_URL`, and `CORS_ORIGINS` on `md-fitness-api` → `https://<your-web-url>`
 
 ### Option B: Docker Compose
 

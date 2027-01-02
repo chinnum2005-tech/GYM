@@ -1,0 +1,28 @@
+# Python / virtualenvs / caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local databases & private uploads
+*.db
+*.sqlite*
+uploads/
+
+# Keys & certs
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Tests & git metadata
+tests/
+.git
+.gitignore
+Dockerfile
+.dockerignore

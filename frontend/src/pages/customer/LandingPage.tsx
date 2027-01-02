@@ -73,7 +73,8 @@ export const LandingPage: React.FC = () => {
         />
 
         <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 sm:py-28 lg:py-36">
-          <div className="max-w-3xl space-y-6 animate-fade-up">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-12">
+            <div className="max-w-3xl space-y-6 animate-fade-up">
             <span className="inline-flex items-center gap-2 rounded-full btn-soft-themed px-4 py-1.5 text-xs font-semibold tracking-wide">
               <Sparkles className="h-3.5 w-3.5" /> {gym?.gym_name || 'MD Fitness'} • {gym?.city || 'Performance Club'}
             </span>
@@ -119,6 +120,15 @@ export const LandingPage: React.FC = () => {
                   </div>
                 </div>
               ))}
+            </div>
+            </div>
+
+            <div className="hidden lg:flex shrink-0 items-center justify-center animate-fade-up">
+              <img
+                src={gym?.logo_url || '/logo.png'}
+                alt={`${gym?.gym_name || 'MD Fitness'} logo`}
+                className="h-80 w-80 xl:h-96 xl:w-96 rounded-full object-cover shadow-2xl drop-shadow-[0_0_45px_rgba(245,158,11,0.28)]"
+              />
             </div>
           </div>
         </div>

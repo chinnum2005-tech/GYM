@@ -93,7 +93,7 @@ class Settings(BaseSettings):
     TWILIO_FROM_NUMBER: str = ""
 
     SMTP_HOST: str = ""
-    SMTP_PORT: int = 587
+    SMTP_PORT: int = 2525
     # Preferred Brevo / standard env var names (with legacy fallback aliases below)
     SMTP_USER: str = ""
     SMTP_KEY: str = ""
@@ -102,6 +102,15 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     SMTP_FROM_EMAIL: str = "noreply@mdfitness.gym"
     SMTP_USE_TLS: bool = True
+
+    # Neon Object Storage (S3-compatible private bucket) & dedicated file encryption key
+    FILE_ENCRYPTION_KEY: str = ""  # Required in production (NO fallback to SECRET_KEY)
+    AWS_ENDPOINT_URL_S3: str = ""
+    AWS_REGION: str = "ap-southeast-1"
+    AWS_ACCESS_KEY_ID: str = ""
+    AWS_SECRET_ACCESS_KEY: str = ""
+    NEON_BUCKET_NAME: str = ""
+    SCREENSHOT_RETENTION_DAYS: int = 90
 
     SEED_OWNER_EMAIL: str = "owner@mdfitness.gym"
     SEED_OWNER_PHONE: str = "9000000001"
@@ -142,10 +151,6 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production requires a strong non-default SEED_OWNER_PASSWORD (>= 12 chars)."
                 )
-            if self.SEED_STAFF_PASSWORD in INSECURE_DEFAULT_PASSWORDS:
-                raise ValueError(
-                    "Production must not use a default SEED_STAFF_PASSWORD."
-                )
             if self.DISTRIBUTED_RATE_LIMITING:
                 rurl = (self.REDIS_URL or "").strip()
                 if not rurl or not (rurl.startswith("redis://") or rurl.startswith("rediss://")):
@@ -165,6 +170,29 @@ class Settings(BaseSettings):
                         raise ValueError("TWILIO_ACCOUNT_SID is required when SMS_PROVIDER='twilio'.")
                     if not ((self.TWILIO_FROM_NUMBER or "").strip() or (self.SMS_SENDER_ID or "").strip()):
                         raise ValueError("TWILIO_FROM_NUMBER (or SMS_SENDER_ID) is required when SMS_PROVIDER='twilio'.")
+            # Strict production requirement: separate FILE_ENCRYPTION_KEY (NO fallback to SECRET_KEY)
+            fek = (self.FILE_ENCRYPTION_KEY or "").strip()
+            if not fek or "CHANGE_ME" in fek or len(fek) < 32:
+                raise ValueError(
+                    "Production requires a separate strong FILE_ENCRYPTION_KEY (Fernet key or >= 32 chars)."
+                )
+            if fek == self.SECRET_KEY.strip():
+                raise ValueError("FILE_ENCRYPTION_KEY must be separate from SECRET_KEY in production.")
+            # Strict production requirement: Neon Object Storage S3 credentials
+            missing_s3 = [
+                name
+                for name, val in (
+                    ("AWS_ENDPOINT_URL_S3", self.AWS_ENDPOINT_URL_S3),
+                    ("AWS_ACCESS_KEY_ID", self.AWS_ACCESS_KEY_ID),
+                    ("AWS_SECRET_ACCESS_KEY", self.AWS_SECRET_ACCESS_KEY),
+                    ("NEON_BUCKET_NAME", self.NEON_BUCKET_NAME),
+                )
+                if not (val or "").strip()
+            ]
+            if missing_s3:
+                raise ValueError(
+                    f"Production requires Neon Object Storage settings: {', '.join(missing_s3)}."
+                )
         return self
 
     @property
@@ -190,6 +218,22 @@ class Settings(BaseSettings):
     @property
     def smtp_enabled(self) -> bool:
         return bool(self.SMTP_HOST.strip() and self.smtp_from_email)
+
+    @property
+    def sms_otp_enabled(self) -> bool:
+        return bool(
+            (self.SMS_PROVIDER or "none").strip().lower() != "none"
+            and (self.SMS_API_KEY or "").strip()
+        )
+
+    @property
+    def object_storage_enabled(self) -> bool:
+        return bool(
+            (self.AWS_ENDPOINT_URL_S3 or "").strip()
+            and (self.AWS_ACCESS_KEY_ID or "").strip()
+            and (self.AWS_SECRET_ACCESS_KEY or "").strip()
+            and (self.NEON_BUCKET_NAME or "").strip()
+        )
 
 
 @lru_cache

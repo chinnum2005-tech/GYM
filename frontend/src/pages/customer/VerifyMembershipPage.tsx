@@ -5,6 +5,7 @@ import { CheckCircle2, XCircle } from 'lucide-react'
 import { api } from '../../lib/api'
 import { formatDate } from '../../lib/format'
 import { Button, Card, LoadingScreen, StatusBadge } from '../../components/ui'
+import { Logo } from '../../components/brand/Logo'
 
 interface VerifyResult {
   valid: boolean
@@ -28,6 +29,9 @@ export const VerifyMembershipPage: React.FC = () => {
   return (
     <div className="min-h-screen bg-obsidian flex items-center justify-center p-4">
       <Card className="w-full max-w-md p-8 text-center space-y-5">
+        <div className="flex justify-center">
+          <Logo name={data?.gym_name || 'MD Fitness'} subtitle="Membership Verification" size="sm" />
+        </div>
         {isLoading ? (
           <LoadingScreen label="Verifying membership pass..." />
         ) : isError || !data ? (

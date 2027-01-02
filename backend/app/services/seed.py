@@ -71,54 +71,11 @@ def seed_database() -> None:
                 )
             )
             print(f"[seed] Created dedicated OWNER account: {owner.email}")
-            owner_record = owner
         else:
             print(f"[seed] Dedicated OWNER account already exists: {any_owner.email}")
-            owner_record = any_owner
 
-        # 3. Staff account
-        staff = db.scalar(select(User).where(User.email == settings.SEED_STAFF_EMAIL.lower()))
-        if staff is None:
-            _validate_seed_password("SEED_STAFF_PASSWORD", settings.SEED_STAFF_PASSWORD, is_prod)
-            staff = User(
-                email=settings.SEED_STAFF_EMAIL.lower(),
-                phone=settings.SEED_STAFF_PHONE,
-                password_hash=hash_password(settings.SEED_STAFF_PASSWORD),
-                role=UserRole.STAFF,
-                is_active=True,
-                is_mobile_verified=True,
-                is_email_verified=True,
-            )
-            db.add(staff)
-            db.flush()
-            db.add(
-                AdminProfile(
-                    user_id=staff.id,
-                    full_name="Front Desk Staff",
-                    designation="Reception & Operations",
-                    permissions={
-                        "confirm_offline_payments": True,
-                        "manage_customers": False,
-                        "manage_plans": False,
-                    },
-                )
-            )
-            # Grant baseline operational permissions to the seeded front-desk staff account
-            starter_staff_keys = [
-                "view_dashboard",
-                "view_customers",
-                "view_membership_requests",
-                "view_payments",
-                "confirm_payments",
-                "view_membership_plans",
-            ]
-            for pk in starter_staff_keys:
-                perm_obj = perm_by_key.get(pk)
-                if perm_obj is not None:
-                    db.add(StaffPermission(staff_id=staff.id, permission_id=perm_obj.id, granted_by_id=owner_record.id))
-            print(f"[seed] Created STAFF account: {staff.email}")
-        else:
-            print(f"[seed] STAFF account already exists: {staff.email}")
+        # 3. Default STAFF account auto-creation intentionally disabled.
+        # Invite staff accounts securely from Owner Console -> Staff & Roles.
 
         # 4. Initial Membership Plans (matching PRD examples, editable from Admin Portal)
         starter_plans = [

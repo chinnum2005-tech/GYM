@@ -31,6 +31,7 @@ class GymSettingsPublic(BaseModel):
     upi_payee_name: str | None = None
     upi_qr_configured: bool = False
     upi_qr_updated_at: datetime | None = None
+    sms_otp_enabled: bool = False
 
 
 class GymSettingsUpdate(BaseModel):

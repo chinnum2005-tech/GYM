@@ -8,15 +8,25 @@ __pycache__/
 
 # Environment secrets
 .env
+.env.*
+!.env.example
 backend/.env
 frontend/.env
 
+# Keys & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
 # Private uploaded files (UPI QR codes & member payment screenshots)
 backend/uploads/
+screenshots/
 
 # Node / Vite
 node_modules/
 frontend/dist/
+frontend/tsconfig.tsbuildinfo
 
 # Logs / OS
 *.log

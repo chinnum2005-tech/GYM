@@ -36,21 +36,26 @@ def test_production_config_rejects_default_seed_passwords_and_insecure_samesite(
             SEED_STAFF_PASSWORD="Unique!StaffPassword#2026",
         )
 
-    # Default SEED_STAFF_PASSWORD rejected
-    with pytest.raises(ValidationError):
-        Settings(
-            ENVIRONMENT="production",
-            SECRET_KEY="x" * 64,
-            OTP_DEV_LOG_ONLY=False,
-            COOKIE_SECURE=True,
-            COOKIE_SAMESITE="none",
-            DEBUG=False,
-            ENFORCE_OWNER_2FA=True,
-            DATABASE_URL="postgresql://u:p@host:5432/db",
-            CORS_ORIGINS=["https://app.example.com"],
-            SEED_OWNER_PASSWORD="Unique!OwnerPassword#2026",
-            SEED_STAFF_PASSWORD="ChangeMe@Staff123!",
-        )
+    # SEED_STAFF_PASSWORD is no longer required in production (staff seeding disabled)
+    s_no_staff = Settings(
+        ENVIRONMENT="production",
+        SECRET_KEY="x" * 64,
+        OTP_DEV_LOG_ONLY=False,
+        COOKIE_SECURE=True,
+        COOKIE_SAMESITE="none",
+        DEBUG=False,
+        ENFORCE_OWNER_2FA=True,
+        DATABASE_URL="postgresql://u:p@host:5432/db",
+        CORS_ORIGINS=["https://app.example.com"],
+        SEED_OWNER_PASSWORD="Unique!OwnerPassword#2026",
+        REDIS_URL="redis://localhost:6379/0",
+        FILE_ENCRYPTION_KEY="f" * 44,
+        AWS_ENDPOINT_URL_S3="https://br-test.storage.c-1.ap-southeast-1.aws.neon.tech",
+        AWS_ACCESS_KEY_ID="nak_live_test",
+        AWS_SECRET_ACCESS_KEY="test-secret",
+        NEON_BUCKET_NAME="md-fitness-private",
+    )
+    assert s_no_staff.SEED_OWNER_PASSWORD == "Unique!OwnerPassword#2026"
 
     # COOKIE_SAMESITE='none' without COOKIE_SECURE=True rejected
     with pytest.raises(ValidationError):
@@ -82,6 +87,11 @@ def test_production_config_rejects_default_seed_passwords_and_insecure_samesite(
         SEED_OWNER_PASSWORD="Unique!OwnerPassword#2026",
         SEED_STAFF_PASSWORD="Unique!StaffPassword#2026",
         REDIS_URL="redis://localhost:6379/0",
+        FILE_ENCRYPTION_KEY="f" * 44,
+        AWS_ENDPOINT_URL_S3="https://br-test.storage.c-1.ap-southeast-1.aws.neon.tech",
+        AWS_ACCESS_KEY_ID="nak_live_test",
+        AWS_SECRET_ACCESS_KEY="test-secret",
+        NEON_BUCKET_NAME="md-fitness-private",
     )
     assert valid.COOKIE_SECURE is True
     assert valid.COOKIE_SAMESITE == "none"
@@ -249,6 +259,11 @@ def test_production_redis_unavailable_fails_closed_no_memory_fallback(client, mo
     monkeypatch.setenv("SEED_OWNER_PASSWORD", "Unique!OwnerPassword#2026")
     monkeypatch.setenv("SEED_STAFF_PASSWORD", "Unique!StaffPassword#2026")
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host:5432/db")
+    monkeypatch.setenv("FILE_ENCRYPTION_KEY", "f" * 44)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://br-test.storage.c-1.ap-southeast-1.aws.neon.tech")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "nak_live_test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setenv("NEON_BUCKET_NAME", "md-fitness-private")
     get_settings.cache_clear()
     try:
         limiter = SlidingWindowRateLimiter()
@@ -466,6 +481,11 @@ def test_csrf_referer_and_missing_headers_blocked_in_production(client, monkeypa
     monkeypatch.setenv("SEED_OWNER_PASSWORD", "Unique!OwnerPassword#2026")
     monkeypatch.setenv("SEED_STAFF_PASSWORD", "Unique!StaffPassword#2026")
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host:5432/db")
+    monkeypatch.setenv("FILE_ENCRYPTION_KEY", "f" * 44)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://br-test.storage.c-1.ap-southeast-1.aws.neon.tech")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "nak_live_test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setenv("NEON_BUCKET_NAME", "md-fitness-private")
     get_settings.cache_clear()
     try:
         # Bad Referer without Origin -> 403
