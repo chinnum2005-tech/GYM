@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.events import event_broker
-from app.core.rate_limit import client_ip
+from app.api.v1.auth import _clear_refresh_cookie
+from app.core.rate_limit import client_ip, rate_limiter
 from app.core.security import (
     get_active_membership,
     hash_password,
@@ -320,6 +321,8 @@ def delete_my_account(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please type DELETE to confirm account deletion.",
         )
+    # A stolen access token must not become a way to guess the password.
+    rate_limiter.check(f"delete_account:{user.id}", max_requests=5, window_seconds=900)
     if not verify_password(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -327,6 +330,8 @@ def delete_my_account(
         )
 
     sync_expired_memberships(db)
+    # Same row lock as request submission, so a new payment request cannot slip in.
+    db.execute(select(User.id).where(User.id == user.id).with_for_update())
 
     active_membership = get_active_membership(db, user.id)
     if active_membership is not None:
@@ -461,7 +466,7 @@ def delete_my_account(
     )
     db.commit()
 
-    response.delete_cookie("refresh_token", path="/")
+    _clear_refresh_cookie(response)
     event_broker.publish("dashboard_updated", {"reason": "member_deleted"})
     return MessageResponse(
         message="Your account has been deleted and anonymized. Payment and receipt records remain retained for accounting compliance."

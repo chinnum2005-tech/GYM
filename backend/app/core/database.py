@@ -17,6 +17,10 @@ if is_sqlite:
 else:
     engine_kwargs["pool_size"] = 10
     engine_kwargs["max_overflow"] = 20
+    # Fail quickly when the database is unreachable, and retire idle connections
+    # before a managed provider closes them.
+    engine_kwargs["pool_recycle"] = 1800
+    engine_kwargs["connect_args"] = {"connect_timeout": 10}
 
 engine = create_engine(settings.DATABASE_URL, **engine_kwargs)
 

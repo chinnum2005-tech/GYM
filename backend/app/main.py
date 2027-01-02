@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -127,6 +128,45 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
     return JSONResponse(
         status_code=500,
         content={"detail": "An unexpected internal error occurred."},
+    )
+
+
+@app.get("/health/live", tags=["Health"])
+def liveness():
+    """The process is up. Deliberately checks nothing else, so an outage elsewhere
+    does not cause the host to restart a healthy instance."""
+    return {"status": "ok"}
+
+
+_storage_probe: dict = {"at": 0.0, "status": ""}
+
+
+@app.get("/health/ready", tags=["Health"])
+def readiness():
+    """Whether this instance can serve traffic: database, Redis and file storage."""
+    from app.core.rate_limit import is_strict_distributed, rate_limiter
+    from app.core.uploads import storage_status
+
+    database = "connected"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.error("Readiness database ping failed (%s)", type(exc).__name__)
+        database = "unreachable"
+
+    redis_ok, redis_status = rate_limiter.ping()
+    redis_required = is_strict_distributed() or bool(get_settings().REDIS_URL.strip())
+
+    # Public endpoint: reuse the storage answer briefly instead of calling it per request.
+    if time.monotonic() - _storage_probe["at"] > 30 or not _storage_probe["status"]:
+        _storage_probe.update(at=time.monotonic(), status=storage_status())
+    storage = _storage_probe["status"]
+
+    ready = database == "connected" and (redis_ok or not redis_required) and storage != "unreachable"
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ok" if ready else "degraded", "database": database, "redis": redis_status, "storage": storage},
     )
 
 

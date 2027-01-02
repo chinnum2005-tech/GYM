@@ -1,6 +1,7 @@
 services:
   # ---------------------------------------------------------------------------
-  # FastAPI Backend (uses existing Neon PostgreSQL via DATABASE_URL) + SSE Sync
+  # FastAPI backend. PostgreSQL is supplied through DATABASE_URL. Keep ONE instance and
+  # one worker: live-update (SSE) events are held in process memory.
   # ---------------------------------------------------------------------------
   - type: web
     name: md-fitness-api
@@ -10,8 +11,8 @@ services:
     # For always-on uptime or persistent local disk, upgrade to Starter ($7/mo).
     plan: free
     buildCommand: pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: alembic upgrade head && python -m app.services.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /health
+    startCommand: alembic upgrade head && python -m app.services.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT --timeout-graceful-shutdown 20
+    healthCheckPath: /health/live
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.9"
@@ -48,7 +49,7 @@ services:
         sync: false
       - key: SECRET_KEY
         generateValue: true
-      # Existing Neon PostgreSQL connection string (set in Render Dashboard -> Environment)
+      # Render PostgreSQL internal URL, or the existing database if it already holds data.
       - key: DATABASE_URL
         sync: false
       - key: FRONTEND_BASE_URL
@@ -81,14 +82,14 @@ services:
         value: "none"
       - key: SMS_API_KEY
         sync: false
-      # Neon Object Storage (S3-compatible private bucket) + dedicated encryption key
+      # Private S3-compatible bucket: Cloudflare R2 (AWS_REGION=auto) or Neon Object Storage.
       # NO fallback to SECRET_KEY in production. Store all values in Render Dashboard only.
       - key: FILE_ENCRYPTION_KEY
         sync: false
       - key: AWS_ENDPOINT_URL_S3
         sync: false
       - key: AWS_REGION
-        value: "ap-southeast-1"
+        sync: false
       - key: AWS_ACCESS_KEY_ID
         sync: false
       - key: AWS_SECRET_ACCESS_KEY
@@ -109,7 +110,7 @@ services:
     staticPublishPath: dist
     envVars:
       - key: NODE_VERSION
-        value: "20"
+        value: "22"
       - key: VITE_API_BASE_URL
         value: "https://md-fitness-api.onrender.com/api/v1"
     headers:

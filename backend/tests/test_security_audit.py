@@ -10,7 +10,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
-from jose import jwt
+import jwt
 from pydantic import ValidationError
 from sqlalchemy import select
 

@@ -23,7 +23,8 @@ mkdir -p "$BACKUP_DIR"
 echo "[backup] Dumping database to ${OUT_FILE}..."
 # Write to a temporary name so a failed dump is never mistaken for a backup.
 trap 'rm -f "${OUT_FILE}.part"' EXIT
-pg_dump "$PG_URL" --no-owner --no-acl | gzip > "${OUT_FILE}.part"
+# Options go before the connection string: not every pg_dump build accepts them after it.
+pg_dump --no-owner --no-acl "$PG_URL" | gzip > "${OUT_FILE}.part"
 gzip -t "${OUT_FILE}.part"
 mv "${OUT_FILE}.part" "$OUT_FILE"
 

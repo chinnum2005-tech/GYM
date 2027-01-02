@@ -18,8 +18,8 @@ export const AuthPage: React.FC<{ initialMode?: 'login' | 'register' }> = ({ ini
   const navigate = useNavigate()
   const [params] = useSearchParams()
   const rawRedirect = params.get('redirect') || '/dashboard'
-  const redirectTo =
-    rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/dashboard'
+  // Same-site paths only. Browsers read "\\" as "/", so "/\\host" would leave the site.
+  const redirectTo = /^\/(?![/\\])[^\\]*$/.test(rawRedirect) ? rawRedirect : '/dashboard'
   const urlMode = params.get('mode')
 
   const [mode, setMode] = useState<Mode>(urlMode === 'forgot' ? 'forgot' : initialMode)

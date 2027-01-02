@@ -28,6 +28,7 @@ from uuid import uuid4
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, UploadFile, status
 from PIL import Image, ImageOps, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
 
@@ -145,7 +146,7 @@ def _process_image(raw: bytes, subdir: str) -> tuple[bytes, str, str]:
 def _get_file_fernet(*, required: bool = False) -> Fernet | None:
     cfg = get_settings()
     raw_key = (cfg.FILE_ENCRYPTION_KEY or "").strip()
-    is_prod = cfg.ENVIRONMENT.lower() == "production"
+    is_prod = cfg.is_production
 
     if not raw_key:
         if is_prod or required:
@@ -205,6 +206,9 @@ def _get_s3_client():
         config=Config(
             s3={"addressing_style": "path"},
             signature_version="s3v4",
+            # R2 and other S3-compatible stores do not all accept the default checksum headers.
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
             connect_timeout=5,
             read_timeout=15,
             retries={"max_attempts": 2, "mode": "standard"},
@@ -245,10 +249,15 @@ async def save_validated_image(upload: UploadFile, subdir: str) -> tuple[str, st
             detail="Image exceeds the maximum allowed size of 5 MB.",
         )
 
+    # Image compression and the storage call block; keep them off the event loop.
+    return await run_in_threadpool(_encrypt_and_store, raw, subdir)
+
+
+def _encrypt_and_store(raw: bytes, subdir: str) -> tuple[str, str]:
     processed, mime, ext = _process_image(raw, subdir)
     cfg = get_settings()
 
-    if cfg.object_storage_enabled or cfg.ENVIRONMENT.lower() == "production":
+    if cfg.object_storage_enabled or cfg.is_production:
         # Encrypt client-side with dedicated FILE_ENCRYPTION_KEY (no fallback to SECRET_KEY)
         ciphertext = encrypt_image_bytes(processed)
         key = f"{subdir}/{uuid4().hex}.{ext}.enc"
@@ -287,16 +296,6 @@ async def save_validated_image(upload: UploadFile, subdir: str) -> tuple[str, st
     return f"{subdir}/{filename}", mime
 
 
-def delete_stored_image(relative_path: str | None) -> None:
-    """Remove a just-saved upload that ended up not being referenced."""
-    if not relative_path:
-        return
-    base = UPLOAD_ROOT.resolve()
-    candidate = (base / relative_path).resolve()
-    if candidate.is_relative_to(base):
-        candidate.unlink(missing_ok=True)
-
-
 def read_stored_image(relative_path: str | None) -> tuple[bytes, str]:
     """Read and decrypt a stored image strictly after caller permission checks."""
     if not _is_valid_storage_key(relative_path):
@@ -306,7 +305,7 @@ def read_stored_image(relative_path: str | None) -> tuple[bytes, str]:
     key = relative_path.replace("\\", "/")
     cfg = get_settings()
 
-    if cfg.object_storage_enabled or (key.endswith(".enc") and cfg.ENVIRONMENT.lower() == "production"):
+    if cfg.object_storage_enabled or (key.endswith(".enc") and cfg.is_production):
         try:
             client = _get_s3_client()
             obj = client.get_object(Bucket=cfg.NEON_BUCKET_NAME.strip(), Key=key)
@@ -353,7 +352,7 @@ def delete_stored_image(relative_path: str | None) -> bool:
         return False
 
     cfg = get_settings()
-    if cfg.object_storage_enabled or (key.endswith(".enc") and cfg.ENVIRONMENT.lower() == "production"):
+    if cfg.object_storage_enabled or (key.endswith(".enc") and cfg.is_production):
         try:
             client = _get_s3_client()
             client.delete_object(Bucket=cfg.NEON_BUCKET_NAME.strip(), Key=key)
@@ -372,6 +371,19 @@ def delete_stored_image(relative_path: str | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def storage_status() -> str:
+    """Readiness probe: ``connected``, ``unreachable`` or ``local_disk``."""
+    cfg = get_settings()
+    if not cfg.object_storage_enabled:
+        return "local_disk"
+    try:
+        _get_s3_client().head_bucket(Bucket=cfg.NEON_BUCKET_NAME.strip())
+        return "connected"
+    except Exception as exc:
+        logger.error("Object storage readiness check failed (%s)", type(exc).__name__)
+        return "unreachable"
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +429,8 @@ def cleanup_expired_screenshots(db, *, retention_days: int | None = None) -> int
     for mreq in rows:
         if delete_stored_image(mreq.screenshot_path):
             purged += 1
+        elif cfg.object_storage_enabled:
+            continue  # keep the reference so the next run retries the delete
         mreq.screenshot_path = None
         mreq.screenshot_mime = None
         record_audit_log(

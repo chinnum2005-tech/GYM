@@ -123,8 +123,6 @@ class Settings(BaseSettings):
     SEED_STAFF_EMAIL: str = "staff@mdfitness.gym"
     SEED_STAFF_PHONE: str = "9000000002"
     SEED_STAFF_PASSWORD: str = "ChangeMe@Staff123!"
-    # Production creates the sample staff account only when explicitly requested.
-    SEED_CREATE_STAFF: bool = False
 
     @model_validator(mode="after")
     def enforce_production_security(self) -> "Settings":

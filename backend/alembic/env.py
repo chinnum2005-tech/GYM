@@ -11,7 +11,8 @@ config = context.config
 settings = get_settings()
 
 # Always read DATABASE_URL from app settings/.env
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# ConfigParser treats "%" as interpolation; URL-encoded passwords contain it.
+config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

@@ -44,7 +44,7 @@ export function clearStoredTokens() {
   }
 }
 
-export async function silentCookieRefresh(): Promise<string | null> {
+async function requestNewAccessToken(): Promise<string | null> {
   try {
     const resp = await axios.post(
       `${API_BASE}/auth/refresh`,
@@ -63,6 +63,22 @@ export async function silentCookieRefresh(): Promise<string | null> {
   }
 }
 
+let pendingRefresh: Promise<string | null> | null = null
+
+// The refresh token is single-use and presenting it twice revokes every session, so
+// concurrent callers share one request, and tabs take turns through a Web Lock.
+export function silentCookieRefresh(): Promise<string | null> {
+  if (!pendingRefresh) {
+    const run = navigator.locks
+      ? navigator.locks.request('md-fitness-refresh', requestNewAccessToken)
+      : requestNewAccessToken()
+    pendingRefresh = Promise.resolve(run).finally(() => {
+      pendingRefresh = null
+    })
+  }
+  return pendingRefresh
+}
+
 api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const token = getStoredToken()
   if (token && config.headers) {
@@ -70,9 +86,6 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   }
   return config
 })
-
-let isRefreshing = false
-let refreshQueue: Array<(token: string | null) => void> = []
 
 api.interceptors.response.use(
   (response) => response,
@@ -86,38 +99,11 @@ api.interceptors.response.use(
       url.includes('/auth/2fa/')
 
     if (error.response?.status === 401 && !original?._retry && !isAuthEndpoint) {
-      if (isRefreshing) {
-        return new Promise((resolve, reject) => {
-          refreshQueue.push((newToken) => {
-            if (!newToken) return reject(error)
-            original.headers.Authorization = `Bearer ${newToken}`
-            resolve(api(original))
-          })
-        })
-      }
-
       original._retry = true
-      isRefreshing = true
-      try {
-        const resp = await axios.post(
-      `${API_BASE}/auth/refresh`,
-      {},
-      { withCredentials: true, headers: { 'X-Requested-With': 'XMLHttpRequest' } }
-    )
-        const { access_token } = resp.data
-        if (!access_token) throw new Error('Refresh failed')
-        setStoredTokens(access_token)
-        refreshQueue.forEach((cb) => cb(access_token))
-        refreshQueue = []
-        original.headers.Authorization = `Bearer ${access_token}`
+      const token = await silentCookieRefresh()
+      if (token) {
+        original.headers.Authorization = `Bearer ${token}`
         return api(original)
-      } catch (refreshErr) {
-        clearStoredTokens()
-        refreshQueue.forEach((cb) => cb(null))
-        refreshQueue = []
-        return Promise.reject(refreshErr)
-      } finally {
-        isRefreshing = false
       }
     }
 

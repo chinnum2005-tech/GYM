@@ -1,7 +1,11 @@
 import os
+import tempfile
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -10,6 +14,10 @@ os.environ["SECRET_KEY"] = "test-secret-key-for-automated-tests-only-minimum-64-
 os.environ["DATABASE_URL"] = "sqlite://"
 os.environ["ENFORCE_OWNER_2FA"] = "false"
 
+# Optional: run the same tests against a real, disposable PostgreSQL database.
+PG_URL = os.environ.get("TEST_DATABASE_URL", "")
+
+from app.core import uploads
 from app.core.database import Base, get_db
 from app.core.permissions import PERMISSION_DEFINITIONS, ROLE_DEFINITIONS
 from app.core.rate_limit import rate_limiter
@@ -21,20 +29,32 @@ from app.services.pricing import get_or_create_settings
 from decimal import Decimal
 
 
+# Keep test images out of the developer's real upload folder.
+uploads.UPLOAD_ROOT = Path(tempfile.mkdtemp(prefix="mdf-test-uploads-"))
+uploads.QR_DIR = uploads.UPLOAD_ROOT / "qr"
+uploads.PROOF_DIR = uploads.UPLOAD_ROOT / "proofs"
+
+
 @pytest.fixture()
 def db_session():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-        future=True,
-    )
+    if PG_URL:
+        # Tables are dropped after every test, so refuse anything but a throwaway database.
+        if "test" not in (make_url(PG_URL).database or ""):
+            raise RuntimeError("TEST_DATABASE_URL must name a disposable database containing 'test'.")
+        engine = create_engine(PG_URL, future=True, pool_size=20)
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+            future=True,
+        )
 
-    @event.listens_for(engine, "connect")
-    def _fk(dbapi_conn, _rec):
-        cur = dbapi_conn.cursor()
-        cur.execute("PRAGMA foreign_keys=ON")
-        cur.close()
+        @event.listens_for(engine, "connect")
+        def _fk(dbapi_conn, _rec):
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
 
     Base.metadata.create_all(bind=engine)
     TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -95,6 +115,7 @@ def db_session():
     yield db
     db.close()
     Base.metadata.drop_all(bind=engine)
+    engine.dispose()
 
 
 @pytest.fixture()
