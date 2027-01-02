@@ -107,6 +107,7 @@ export const App: React.FC = () => {
         <Route path="/profile" element={<ProfilePage />} />
         <Route path="/payments" element={<PaymentHistoryPage />} />
         <Route path="/renew" element={<RenewalPage />} />
+        <Route path="/notifications" element={<NotificationsPage />} />
 
         {/* Stage B: Strictly locked until admin confirms payment & activates membership */}
         <Route
@@ -122,14 +123,6 @@ export const App: React.FC = () => {
           element={
             <RequireActiveMember>
               <MembershipCardPage />
-            </RequireActiveMember>
-          }
-        />
-        <Route
-          path="/notifications"
-          element={
-            <RequireActiveMember>
-              <NotificationsPage />
             </RequireActiveMember>
           }
         />

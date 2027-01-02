@@ -57,7 +57,6 @@ export function useRealtimeSync() {
           queryClient.invalidateQueries({ queryKey: ['admin-notifications'] })
           queryClient.invalidateQueries({ queryKey: ['notifications'] })
           queryClient.invalidateQueries({ queryKey: ['my-membership-requests'] })
-          queryClient.invalidateQueries({ queryKey: ['my-access-status'] })
           queryClient.invalidateQueries({ queryKey: ['access-status'] })
         })
         es.addEventListener('dashboard_updated', () => {
@@ -71,6 +70,7 @@ export function useRealtimeSync() {
         })
         es.addEventListener('notification', () => {
           queryClient.invalidateQueries({ queryKey: ['notifications'] })
+          queryClient.invalidateQueries({ queryKey: ['admin-notifications'] })
         })
       } catch {
         // Silent fallback to polling/refetch-on-focus

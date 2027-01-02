@@ -9,7 +9,8 @@ import { Button, Card, EmptyState, LoadingScreen, Modal, Select, StatusBadge, Te
 import type { Membership } from '../../types'
 
 export const AdminMemberships: React.FC = () => {
-  const { isOwner } = useAuth()
+  const { hasPermission } = useAuth()
+  const canManageMemberships = hasPermission('manage_memberships')
   const toast = useToast()
   const qc = useQueryClient()
   const [search, setSearch] = useState('')
@@ -116,17 +117,17 @@ export const AdminMemberships: React.FC = () => {
                         <Button variant="ghost" size="sm" onClick={() => setHistoryTarget(m)} title="View History">
                           <History className="h-3.5 w-3.5" />
                         </Button>
-                        {isOwner && m.status === 'ACTIVE' && (
+                        {canManageMemberships && m.status === 'ACTIVE' && (
                           <Button variant="ghost" size="sm" onClick={() => setActionModal({ m, type: 'suspend' })} title="Suspend">
                             <PauseCircle className="h-3.5 w-3.5 text-amber-300" />
                           </Button>
                         )}
-                        {isOwner && m.status === 'SUSPENDED' && (
+                        {canManageMemberships && m.status === 'SUSPENDED' && (
                           <Button variant="ghost" size="sm" onClick={() => setActionModal({ m, type: 'reactivate' })} title="Reactivate">
                             <PlayCircle className="h-3.5 w-3.5 text-emerald-400" />
                           </Button>
                         )}
-                        {isOwner && (m.status === 'ACTIVE' || m.status === 'SUSPENDED') && (
+                        {canManageMemberships && (m.status === 'ACTIVE' || m.status === 'SUSPENDED') && (
                           <Button variant="ghost" size="sm" onClick={() => setActionModal({ m, type: 'cancel' })} title="Cancel">
                             <XCircle className="h-3.5 w-3.5 text-red-400" />
                           </Button>

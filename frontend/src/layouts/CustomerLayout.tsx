@@ -200,6 +200,7 @@ export const CustomerDashLayout: React.FC = () => {
         { to: '/application-status', label: 'Payment Status', icon: QrCode },
         { to: '/renew', label: 'Membership Plans', icon: RefreshCw },
         { to: '/payments', label: 'Payment History', icon: CreditCard },
+        { to: '/notifications', label: 'Notifications', icon: Bell },
         { to: '/profile', label: 'Profile', icon: User },
       ]
 

@@ -113,7 +113,7 @@ export const AdminLayout: React.FC = () => {
   ]
 
   const navItems = allNavItems.filter((item) => {
-    if (item.to === '/admin/staff' && !isOwner) return hasPermission('manage_staff')
+    if (item.to === '/admin/staff') return isOwner
     return hasPermission(item.permission)
   })
 

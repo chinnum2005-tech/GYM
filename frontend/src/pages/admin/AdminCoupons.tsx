@@ -9,7 +9,8 @@ import { Button, Card, EmptyState, Input, LoadingScreen, Modal, Select, StatusBa
 import type { Coupon, DiscountType } from '../../types'
 
 export const AdminCoupons: React.FC = () => {
-  const { isOwner } = useAuth()
+  const { hasPermission } = useAuth()
+  const canManageDiscounts = hasPermission('manage_discounts')
   const toast = useToast()
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
@@ -92,7 +93,7 @@ export const AdminCoupons: React.FC = () => {
           <h1 className="text-2xl font-display font-bold text-white">Discounts & Coupons</h1>
           <p className="text-sm text-muted mt-0.5">All discount validation and pricing happens strictly on the backend.</p>
         </div>
-        {isOwner && (
+        {canManageDiscounts && (
           <Button onClick={openCreate}>
             <Plus className="h-4 w-4" /> Create Discount
           </Button>
@@ -119,7 +120,7 @@ export const AdminCoupons: React.FC = () => {
                   <th className="text-left px-5 py-3">Validity</th>
                   <th className="text-left px-5 py-3">Usage</th>
                   <th className="text-left px-5 py-3">Status</th>
-                  {isOwner && <th className="text-right px-5 py-3">Actions</th>}
+                  {canManageDiscounts && <th className="text-right px-5 py-3">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
@@ -141,7 +142,7 @@ export const AdminCoupons: React.FC = () => {
                     <td className="px-5 py-3">
                       <StatusBadge status={c.is_active ? 'ACTIVE' : 'CANCELLED'} label={c.is_active ? 'Active' : 'Inactive'} />
                     </td>
-                    {isOwner && (
+                    {canManageDiscounts && (
                       <td className="px-5 py-3 text-right">
                         <Button variant="ghost" size="sm" onClick={() => openEdit(c)}>
                           <Edit2 className="h-3.5 w-3.5" /> Edit

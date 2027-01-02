@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, QrCode, Save, Upload } from 'lucide-react'
+import { CheckCircle2, Plus, QrCode, Save, Trash2, Upload } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
 import { useToast } from '../../context/ToastContext'
 import { Button, Card, Input, LoadingScreen, Select, Textarea } from '../../components/ui'
@@ -16,6 +16,7 @@ export const AdminSettings: React.FC = () => {
 
   const [form, setForm] = useState<Partial<GymSettings>>({})
   const [facilitiesText, setFacilitiesText] = useState('')
+  const [hoursRows, setHoursRows] = useState<Array<{ day: string; time: string }>>([])
   const [qrFile, setQrFile] = useState<File | null>(null)
   const [upiId, setUpiId] = useState('')
   const [upiPayee, setUpiPayee] = useState('')
@@ -25,6 +26,12 @@ export const AdminSettings: React.FC = () => {
     if (data) {
       setForm(data)
       setFacilitiesText((data.facilities || []).join('\n'))
+      const entries = Object.entries(data.operating_hours || {})
+      setHoursRows(
+        entries.length > 0
+          ? entries.map(([day, time]) => ({ day, time: String(time) }))
+          : [{ day: 'Monday - Friday', time: '05:30 AM – 10:30 PM' }]
+      )
       setUpiId(data.upi_id || '')
       setUpiPayee(data.upi_payee_name || data.gym_name || '')
     }
@@ -77,15 +84,23 @@ export const AdminSettings: React.FC = () => {
 
   const saveMut = useMutation({
     mutationFn: async () => {
+      const operating_hours: Record<string, string> = {}
+      for (const row of hoursRows) {
+        const k = row.day.trim()
+        const v = row.time.trim()
+        if (k && v) operating_hours[k] = v
+      }
       const payload = {
         gym_name: form.gym_name,
         tagline: form.tagline,
         about_text: form.about_text,
+        logo_url: form.logo_url?.trim() || null,
         address: form.address,
         city: form.city,
         phone: form.phone,
         email: form.email,
         website_url: form.website_url?.trim() || null,
+        operating_hours,
         google_maps_embed_url: form.google_maps_embed_url?.trim() || null,
         facilities: facilitiesText.split('\n').map((s) => s.trim()).filter(Boolean),
         upi_instructions: form.upi_instructions,
@@ -97,6 +112,7 @@ export const AdminSettings: React.FC = () => {
         tax_name: form.tax_name,
         tax_rate: Number(form.tax_rate) || 0,
         allow_coupon_stacking: form.allow_coupon_stacking,
+        currency_symbol: form.currency_symbol?.trim() || '₹',
       }
       return (await api.put<GymSettings>('/admin/settings', payload)).data
     },
@@ -214,8 +230,66 @@ export const AdminSettings: React.FC = () => {
             <Input label="Email" type="email" value={form.email || ''} onChange={(e) => setForm({ ...form, email: e.target.value })} />
             <Input label="Address" value={form.address || ''} onChange={(e) => setForm({ ...form, address: e.target.value })} />
             <Input label="City" value={form.city || ''} onChange={(e) => setForm({ ...form, city: e.target.value })} />
+            <Input
+              label="Website URL (optional)"
+              type="url"
+              placeholder="https://mdfitness.gym"
+              value={form.website_url || ''}
+              onChange={(e) => setForm({ ...form, website_url: e.target.value })}
+            />
+            <Input
+              label="Logo URL (optional)"
+              type="url"
+              placeholder="https://.../logo.png"
+              value={form.logo_url || ''}
+              onChange={(e) => setForm({ ...form, logo_url: e.target.value })}
+            />
           </div>
           <Textarea label="About the Gym" rows={3} value={form.about_text || ''} onChange={(e) => setForm({ ...form, about_text: e.target.value })} />
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-muted">Operating Hours</label>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setHoursRows((rows) => [...rows, { day: '', time: '' }])}
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Row
+              </Button>
+            </div>
+            <div className="space-y-2">
+              {hoursRows.map((row, idx) => (
+                <div key={idx} className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    className="flex-1 rounded-xl bg-obsidian border border-line px-3.5 py-2 text-sm text-white placeholder:text-muted/60 focus:outline-none focus:border-accent/70"
+                    placeholder="e.g. Monday - Friday"
+                    value={row.day}
+                    onChange={(e) =>
+                      setHoursRows((rows) => rows.map((r, i) => (i === idx ? { ...r, day: e.target.value } : r)))
+                    }
+                  />
+                  <input
+                    className="flex-1 rounded-xl bg-obsidian border border-line px-3.5 py-2 text-sm text-white placeholder:text-muted/60 focus:outline-none focus:border-accent/70"
+                    placeholder="e.g. 05:30 AM – 10:30 PM"
+                    value={row.time}
+                    onChange={(e) =>
+                      setHoursRows((rows) => rows.map((r, i) => (i === idx ? { ...r, time: e.target.value } : r)))
+                    }
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    title="Remove row"
+                    onClick={() => setHoursRows((rows) => rows.filter((_, i) => i !== idx))}
+                  >
+                    <Trash2 className="h-4 w-4 text-red-400" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
           <Input
             label="Google Maps Embed URL (optional iframe src)"
             placeholder="https://www.google.com/maps/embed?..."
@@ -241,7 +315,14 @@ export const AdminSettings: React.FC = () => {
               <option value="STACK_AFTER_EXPIRY">Extend after current expiry date</option>
               <option value="START_ON_PAYMENT">Start immediately on approval</option>
             </Select>
-            <div className="flex items-end gap-4 pb-2">
+            <Input
+              label="Currency Symbol"
+              maxLength={8}
+              placeholder="₹"
+              value={form.currency_symbol || '₹'}
+              onChange={(e) => setForm({ ...form, currency_symbol: e.target.value })}
+            />
+            <div className="flex items-center gap-4 sm:col-span-2">
               <label className="flex items-center gap-2 text-xs cursor-pointer">
                 <input
                   type="checkbox"

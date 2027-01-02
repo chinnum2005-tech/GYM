@@ -69,7 +69,7 @@ export const SubmitRequestPage: React.FC = () => {
         notes: notes.trim() || undefined,
       })
       toast.success('Membership request submitted! Track approval progress below.')
-      qc.invalidateQueries({ queryKey: ['my-access-status'] })
+      qc.invalidateQueries({ queryKey: ['access-status'] })
       qc.invalidateQueries({ queryKey: ['my-membership-requests'] })
       navigate('/application-status')
     } catch (err) {

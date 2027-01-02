@@ -34,7 +34,8 @@ const emptyForm: PlanForm = {
 }
 
 export const AdminPlans: React.FC = () => {
-  const { isOwner } = useAuth()
+  const { hasPermission } = useAuth()
+  const canManagePlans = hasPermission('manage_membership_plans')
   const toast = useToast()
   const qc = useQueryClient()
   const [modalOpen, setModalOpen] = useState(false)
@@ -111,7 +112,7 @@ export const AdminPlans: React.FC = () => {
             Changes sync immediately to the Customer Portal. Historical purchases keep their original price snapshot.
           </p>
         </div>
-        {isOwner && (
+        {canManagePlans && (
           <Button
             onClick={() => {
               setForm(emptyForm)
@@ -173,7 +174,7 @@ export const AdminPlans: React.FC = () => {
                 </ul>
               </div>
 
-              {isOwner && !p.is_archived && (
+              {canManagePlans && !p.is_archived && (
                 <div className="mt-5 pt-4 border-t border-line flex flex-wrap gap-2">
                   <Button variant="secondary" size="sm" onClick={() => openEdit(p)}>
                     <Edit2 className="h-3.5 w-3.5" /> Edit

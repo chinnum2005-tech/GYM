@@ -29,7 +29,8 @@ interface CustomerRow {
 }
 
 export const AdminCustomers: React.FC = () => {
-  const { isOwner } = useAuth()
+  const { hasPermission } = useAuth()
+  const canManageCustomers = hasPermission('manage_customers')
   const toast = useToast()
   const qc = useQueryClient()
   const [search, setSearch] = useState('')
@@ -186,7 +187,7 @@ export const AdminCustomers: React.FC = () => {
               </div>
             </div>
 
-            {isOwner && !editForm && (
+            {canManageCustomers && !editForm && (
               <div className="flex gap-2">
                 <Button variant="secondary" size="sm" onClick={() => setEditForm({ ...detail.customer })}>
                   Edit Profile

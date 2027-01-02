@@ -24,7 +24,8 @@ interface ReportData {
 }
 
 export const AdminReports: React.FC = () => {
-  const { isOwner } = useAuth()
+  const { hasPermission } = useAuth()
+  const canExportReports = hasPermission('export_reports')
   const { resolvedTheme } = useTheme()
   const chart =
     resolvedTheme === 'aurora'
@@ -50,7 +51,7 @@ export const AdminReports: React.FC = () => {
           <h1 className="text-2xl font-display font-bold text-white">Reports & Analytics</h1>
           <p className="text-sm text-muted mt-0.5">Filter by date range and export CSV or PDF financial summaries.</p>
         </div>
-        {isOwner && (
+        {canExportReports && (
           <div className="flex gap-2">
             <Button
               variant="secondary"
