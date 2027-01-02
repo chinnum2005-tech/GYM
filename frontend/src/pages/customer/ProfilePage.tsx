@@ -1,21 +1,27 @@
 import React, { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { Phone, Save } from 'lucide-react'
-import { api, extractErrorMessage } from '../../lib/api'
+import { AlertTriangle, Phone, Save, Trash2 } from 'lucide-react'
+import { api, clearStoredTokens, extractErrorMessage } from '../../lib/api'
+import { queryClient } from '../../lib/queryClient'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
-import { Button, Card, Input, LoadingScreen, Select } from '../../components/ui'
+import { Button, Card, Input, LoadingScreen, Modal, Select } from '../../components/ui'
 import type { CustomerProfile } from '../../types'
 
 export const ProfilePage: React.FC = () => {
   const { refreshUser } = useAuth()
   const toast = useToast()
+  const navigate = useNavigate()
   const { data: profile, isLoading, refetch } = useQuery({
     queryKey: ['my-profile'],
     queryFn: async () => (await api.get<CustomerProfile>('/customers/me')).data,
   })
 
   const [form, setForm] = useState<Partial<CustomerProfile>>({})
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deletePassword, setDeletePassword] = useState('')
+  const [deleteConfirm, setDeleteConfirm] = useState('')
 
   useEffect(() => {
     if (profile) setForm(profile)
@@ -38,6 +44,24 @@ export const ProfilePage: React.FC = () => {
       toast.success('Profile updated successfully.')
       await refetch()
       await refreshUser()
+    },
+    onError: (err) => toast.error(extractErrorMessage(err)),
+  })
+
+  const deleteAccountMut = useMutation({
+    mutationFn: async () =>
+      (
+        await api.post<{ message: string }>('/customers/me/delete-account', {
+          password: deletePassword,
+          confirmation: deleteConfirm.trim(),
+        })
+      ).data,
+    onSuccess: async (res) => {
+      clearStoredTokens()
+      queryClient.clear()
+      await refreshUser()
+      toast.success(res.message || 'Your account has been deleted.')
+      navigate('/', { replace: true })
     },
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
@@ -89,6 +113,81 @@ export const ProfilePage: React.FC = () => {
           </div>
         </form>
       </Card>
+
+      <Card className="p-6 border-red-500/30 bg-red-500/[0.04] space-y-4">
+        <div className="flex items-start gap-3">
+          <AlertTriangle className="h-5 w-5 text-red-400 shrink-0 mt-0.5" />
+          <div>
+            <h2 className="text-base font-display font-semibold text-white">Delete Account</h2>
+            <p className="text-xs text-muted mt-1 leading-relaxed">
+              Permanently anonymize your personal details, disable login, sign out all devices, and invalidate your
+              membership card and QR verification link. Payment and receipt records are retained for accounting
+              compliance. Accounts with an active membership or a payment under review cannot be deleted.
+            </p>
+          </div>
+        </div>
+        <div>
+          <Button
+            type="button"
+            variant="danger"
+            onClick={() => {
+              setDeletePassword('')
+              setDeleteConfirm('')
+              setDeleteOpen(true)
+            }}
+          >
+            <Trash2 className="h-4 w-4" /> Delete My Account
+          </Button>
+        </div>
+      </Card>
+
+      <Modal
+        open={deleteOpen}
+        onClose={() => setDeleteOpen(false)}
+        title="Confirm Account Deletion"
+        subtitle="This action cannot be undone."
+      >
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault()
+            deleteAccountMut.mutate()
+          }}
+        >
+          <div className="rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-200 leading-relaxed">
+            Your name, email, mobile number, address, and emergency contacts will be anonymized. Your account will be
+            permanently disabled and your QR membership card will show as invalid. Existing payment receipts remain on
+            file for gym accounting.
+          </div>
+          <Input
+            label="Enter your current password"
+            type="password"
+            value={deletePassword}
+            onChange={(e) => setDeletePassword(e.target.value)}
+            required
+          />
+          <Input
+            label="Type DELETE to confirm"
+            placeholder="DELETE"
+            value={deleteConfirm}
+            onChange={(e) => setDeleteConfirm(e.target.value)}
+            required
+          />
+          <div className="flex justify-end gap-2 pt-1">
+            <Button type="button" variant="ghost" onClick={() => setDeleteOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="danger"
+              loading={deleteAccountMut.isPending}
+              disabled={deleteConfirm.trim() !== 'DELETE' || !deletePassword}
+            >
+              <Trash2 className="h-4 w-4" /> Permanently Delete Account
+            </Button>
+          </div>
+        </form>
+      </Modal>
     </div>
   )
 }

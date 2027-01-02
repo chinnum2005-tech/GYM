@@ -91,3 +91,25 @@ def read_stored_image(relative_path: str | None) -> tuple[bytes, str]:
     if mime == "application/octet-stream":
         raise HTTPException(status_code=404, detail="Stored image is invalid.")
     return data, mime
+
+
+def delete_stored_image(relative_path: str | None) -> bool:
+    """Safely delete a member proof image under uploads/proofs/.
+
+    Never deletes gym QR images (uploads/qr/) or anything outside UPLOAD_ROOT.
+    """
+    if not relative_path:
+        return False
+    normalized = relative_path.replace("\\", "/").lstrip("/")
+    if not normalized.startswith("proofs/"):
+        return False
+    base = UPLOAD_ROOT.resolve()
+    proofs_base = PROOF_DIR.resolve()
+    candidate = (base / normalized).resolve()
+    if not candidate.is_relative_to(proofs_base) or not candidate.is_file():
+        return False
+    try:
+        candidate.unlink()
+        return True
+    except OSError:
+        return False

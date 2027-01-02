@@ -69,3 +69,8 @@ class AdminCustomerUpdate(BaseModel):
     emergency_contact_phone: str | None = Field(default=None, max_length=20)
     fitness_goal: str | None = Field(default=None, max_length=255)
     is_active: bool | None = None
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
+    confirmation: str = Field(..., min_length=1, max_length=32)

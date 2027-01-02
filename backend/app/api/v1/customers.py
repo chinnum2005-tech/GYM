@@ -1,18 +1,51 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+import secrets
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import get_active_membership, require_active_member, require_customer
-from app.models.entities import CustomerProfile, Membership, Notification, Payment, Registration, User
-from app.models.enums import MembershipStatus
+from app.core.events import event_broker
+from app.core.rate_limit import client_ip
+from app.core.security import (
+    get_active_membership,
+    hash_password,
+    require_active_member,
+    require_customer,
+    utcnow,
+    verify_password,
+)
+from app.core.uploads import delete_stored_image
+from app.models.entities import (
+    ContactChangeRequest,
+    CustomerProfile,
+    Membership,
+    MembershipRequest,
+    Notification,
+    OtpCode,
+    PasswordResetToken,
+    Payment,
+    RefreshToken,
+    Registration,
+    User,
+)
+from app.models.enums import (
+    MembershipRequestStatus,
+    MembershipStatus,
+    PaymentStatus,
+    UserRole,
+)
 from app.schemas.commerce import MembershipHistoryItem, MembershipResponse, PaymentResponse, RegistrationResponse
+from app.schemas.common import MessageResponse
 from app.schemas.customer import (
     CompleteProfileRequest,
     CustomerProfileResponse,
     CustomerProfileUpdate,
+    DeleteAccountRequest,
 )
+from app.services.audit import record_audit_log
 from app.services.membership_service import remaining_days_for, sync_expired_memberships
 
 router = APIRouter(prefix="/customers", tags=["Customer Portal"])
@@ -271,3 +304,182 @@ def get_member_benefits(
         "facilities": active.plan.facilities if active.plan else [],
         "valid_until": active.end_date.isoformat(),
     }
+
+
+_OPEN_REQUEST_STATUSES = (
+    MembershipRequestStatus.REQUESTED,
+    MembershipRequestStatus.QR_SENT,
+    MembershipRequestStatus.PAYMENT_SUBMITTED,
+    MembershipRequestStatus.UNDER_REVIEW,
+)
+
+
+@router.post("/me/delete-account", response_model=MessageResponse)
+def delete_my_account(
+    payload: DeleteAccountRequest,
+    request: Request,
+    response: Response,
+    user: User = Depends(require_customer),
+    db: Session = Depends(get_db),
+):
+    """Anonymize a member account while preserving payment and receipt records.
+
+    Strictly limited to CUSTOMER accounts (never OWNER or STAFF). Blocked while
+    a membership is active or any payment/request is open or under review.
+    """
+    if user.role != UserRole.CUSTOMER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only member accounts can be deleted here. Owner and staff accounts cannot self-delete.",
+        )
+    if payload.confirmation.strip() != "DELETE":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please type DELETE to confirm account deletion.",
+        )
+    if not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect password. Account was not deleted.",
+        )
+
+    sync_expired_memberships(db)
+
+    active_membership = get_active_membership(db, user.id)
+    if active_membership is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot delete your account while membership {active_membership.membership_number} "
+                f"is active (valid until {active_membership.end_date.strftime('%d %b %Y')}). "
+                "Wait until it expires or ask the gym to cancel it first."
+            ),
+        )
+
+    open_req = db.scalar(
+        select(MembershipRequest).where(
+            MembershipRequest.customer_id == user.id,
+            MembershipRequest.status.in_(_OPEN_REQUEST_STATUSES),
+        )
+    )
+    if open_req is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot delete your account while payment request {open_req.request_number} "
+                f"is {open_req.status.value.replace('_', ' ').lower()}. "
+                "Cancel the request or wait until verification finishes."
+            ),
+        )
+
+    pending_payment = db.scalar(
+        select(Payment).where(
+            Payment.user_id == user.id,
+            Payment.status == PaymentStatus.PENDING,
+        )
+    )
+    if pending_payment is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot delete your account while payment {pending_payment.receipt_number} "
+                "is pending review or confirmation."
+            ),
+        )
+
+    now = utcnow()
+    old_email = user.email
+    old_phone = user.phone
+    short_id = uuid4().hex[:12]
+    anon_email = f"deleted-{short_id}@deleted.invalid"
+    anon_phone = f"del-{short_id}"
+
+    # Anonymize personal profile details
+    profile = user.customer_profile
+    if profile is not None:
+        profile.full_name = "Deleted Member"
+        profile.date_of_birth = None
+        profile.gender = None
+        profile.address = None
+        profile.emergency_contact_name = None
+        profile.emergency_contact_phone = None
+        profile.fitness_goal = None
+        profile.profile_completed = False
+
+    # Anonymize contact snapshot on legacy registrations (keeps financial snapshots)
+    regs = db.scalars(select(Registration).where(Registration.user_id == user.id)).all()
+    for reg in regs:
+        reg.full_name = "Deleted Member"
+        reg.email = anon_email
+        reg.phone = anon_phone
+        reg.notes = None
+
+    # Delete uploaded proof files ONLY on non-approved requests (keep approved payment records)
+    deleted_files = 0
+    mreqs = db.scalars(select(MembershipRequest).where(MembershipRequest.customer_id == user.id)).all()
+    for mreq in mreqs:
+        if mreq.status != MembershipRequestStatus.APPROVED:
+            if mreq.screenshot_path and delete_stored_image(mreq.screenshot_path):
+                deleted_files += 1
+            mreq.screenshot_path = None
+            mreq.screenshot_mime = None
+            mreq.notes = None
+            mreq.proof_notes = None
+
+    # Invalidate memberships so cards and /verify/:code report invalid
+    memberships = db.scalars(select(Membership).where(Membership.user_id == user.id)).all()
+    for m in memberships:
+        if m.status != MembershipStatus.CANCELLED:
+            m.status = MembershipStatus.CANCELLED
+            m.cancelled_reason = "Member account deleted"
+
+    # Disable login & revoke all sessions/JWTs immediately
+    user.email = anon_email
+    user.phone = anon_phone
+    user.password_hash = hash_password(secrets.token_urlsafe(48))
+    user.is_active = False
+    user.is_email_verified = False
+    user.is_mobile_verified = False
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    user.totp_enabled = False
+    user.totp_secret_encrypted = None
+    user.totp_verified_at = None
+    user.token_version = int(user.token_version or 0) + 1
+
+    active_tokens = db.scalars(
+        select(RefreshToken).where(
+            RefreshToken.user_id == user.id,
+            RefreshToken.revoked_at.is_(None),
+        )
+    ).all()
+    for rt in active_tokens:
+        rt.revoked_at = now
+
+    # Clean up personal ephemeral data (OTPs, reset tokens, contact changes, inbox notifications)
+    db.execute(delete(OtpCode).where(or_(OtpCode.target == old_email, OtpCode.target == old_phone)))
+    db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user.id))
+    db.execute(delete(ContactChangeRequest).where(ContactChangeRequest.user_id == user.id))
+    db.execute(delete(Notification).where(Notification.user_id == user.id))
+
+    record_audit_log(
+        db,
+        actor=None,
+        action="MEMBER_ACCOUNT_DELETED",
+        entity_type="User",
+        entity_id=user.id,
+        new_value={
+            "anonymized": True,
+            "deleted_proof_files": deleted_files,
+            "revoked_sessions": len(active_tokens),
+            "payments_retained": True,
+        },
+        ip_address=client_ip(request),
+    )
+    db.commit()
+
+    response.delete_cookie("refresh_token", path="/")
+    event_broker.publish("dashboard_updated", {"reason": "member_deleted"})
+    return MessageResponse(
+        message="Your account has been deleted and anonymized. Payment and receipt records remain retained for accounting compliance."
+    )

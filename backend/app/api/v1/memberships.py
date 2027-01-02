@@ -26,12 +26,25 @@ def verify_membership_qr(qr_code_token: str, db: Session = Depends(get_db)):
     if m is None:
         raise HTTPException(status_code=404, detail="Invalid or unrecognized membership QR code.")
     gs = get_or_create_settings(db)
+    # Deleted accounts must always verify as invalid
+    is_deleted = m.user is None or m.user.email.endswith("@deleted.invalid")
+    if is_deleted:
+        return PublicMembershipVerification(
+            valid=False,
+            membership_number=m.membership_number,
+            member_display_name="Deleted Member",
+            plan_name=m.plan_name_snapshot,
+            status=MembershipStatus.CANCELLED,
+            start_date=m.start_date,
+            end_date=m.end_date,
+            gym_name=gs.gym_name,
+        )
     # Display only first name + last initial for privacy
     raw_name = m.user.customer_profile.full_name if (m.user and m.user.customer_profile) else "Member"
     parts = raw_name.strip().split()
     display_name = parts[0] if len(parts) == 1 else f"{parts[0]} {parts[-1][0]}."
     return PublicMembershipVerification(
-        valid=m.status == MembershipStatus.ACTIVE,
+        valid=m.status == MembershipStatus.ACTIVE and bool(m.user and m.user.is_active),
         membership_number=m.membership_number,
         member_display_name=display_name,
         plan_name=m.plan_name_snapshot,
@@ -53,6 +66,11 @@ def download_membership_card_pdf(
         raise HTTPException(status_code=404, detail="Membership not found.")
     if user.role == UserRole.CUSTOMER and m.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied.")
+    if m.user is None or m.user.email.endswith("@deleted.invalid"):
+        raise HTTPException(
+            status_code=404,
+            detail="This membership card is invalid because the member account was deleted.",
+        )
     if user.role == UserRole.CUSTOMER and m.status != MembershipStatus.ACTIVE:
         raise HTTPException(
             status_code=403,
