@@ -59,9 +59,9 @@ services:
       - key: CORS_ORIGINS
         value: '["https://md-fitness-web.onrender.com"]'
       - key: SEED_OWNER_EMAIL
-        value: "owner@mdfitness.gym"
+        value: "mdfitness973@gmail.com"
       - key: SEED_OWNER_PHONE
-        value: "9000000001"
+        value: "9731116083"
       - key: SEED_OWNER_PASSWORD
         sync: false
       # Brevo SMTP (port 2525 with STARTTLS — recommended for cloud hosts blocking 587)
