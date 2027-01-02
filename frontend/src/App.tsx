@@ -20,6 +20,7 @@ import { MembershipCardPage } from './pages/customer/MembershipCardPage'
 import { RenewalPage } from './pages/customer/RenewalPage'
 import { NotificationsPage } from './pages/customer/NotificationsPage'
 import { VerifyMembershipPage } from './pages/customer/VerifyMembershipPage'
+import { SecurityPage } from './pages/shared/SecurityPage'
 
 import { AdminLoginPage } from './pages/admin/AdminLoginPage'
 import { AcceptInvitePage } from './pages/admin/AcceptInvitePage'
@@ -108,6 +109,7 @@ export const App: React.FC = () => {
         <Route path="/payments" element={<PaymentHistoryPage />} />
         <Route path="/renew" element={<RenewalPage />} />
         <Route path="/notifications" element={<NotificationsPage />} />
+        <Route path="/security" element={<SecurityPage />} />
 
         {/* Stage B: Strictly locked until admin confirms payment & activates membership */}
         <Route
@@ -244,6 +246,7 @@ export const App: React.FC = () => {
             </RequireAdmin>
           }
         />
+        <Route path="security" element={<SecurityPage />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/" replace />} />

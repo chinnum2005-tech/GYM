@@ -165,6 +165,22 @@ export const AdminLayout: React.FC = () => {
               </NavLink>
             ))
           )}
+          <div className="pt-2 mt-2 border-t border-line/70">
+            <NavLink
+              to="/admin/security"
+              onClick={() => setMobileOpen(false)}
+              className={({ isActive }) =>
+                `flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all duration-150 ${
+                  isActive
+                    ? 'btn-soft-themed font-semibold'
+                    : 'text-muted hover:text-fg hover:bg-surface-2/80 border border-transparent'
+                }`
+              }
+            >
+              <Settings className="h-4 w-4 shrink-0" />
+              <span className="truncate">Account Security</span>
+            </NavLink>
+          </div>
         </nav>
 
         <div className="p-4 border-t border-line space-y-3 shrink-0">

@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Copy, Mail, Plus, RefreshCw, ShieldCheck, UserCog, XCircle } from 'lucide-react'
+import { Copy, LogOut, Mail, Plus, RefreshCw, ShieldCheck, UserCog, XCircle } from 'lucide-react'
 import { api, extractErrorMessage } from '../../lib/api'
 import { useToast } from '../../context/ToastContext'
 import { formatDateTime } from '../../lib/format'
@@ -105,6 +105,15 @@ export const AdminStaff: React.FC = () => {
     onSuccess: () => {
       toast.success('Staff account status updated & active sessions refreshed.')
       qc.invalidateQueries({ queryKey: ['admin-staff'] })
+    },
+    onError: (err) => toast.error(extractErrorMessage(err)),
+  })
+
+  const forceLogoutMut = useMutation({
+    mutationFn: async (staffId: string) =>
+      (await api.post<{ message: string }>(`/admin/staff/${staffId}/revoke-sessions`)).data,
+    onSuccess: (res) => {
+      toast.success(res.message || 'All active sessions revoked.')
     },
     onError: (err) => toast.error(extractErrorMessage(err)),
   })
@@ -216,6 +225,19 @@ export const AdminStaff: React.FC = () => {
                               }}
                             >
                               <ShieldCheck className="h-3.5 w-3.5" /> Permissions
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              title="Force Logout (revoke all sessions)"
+                              loading={forceLogoutMut.isPending}
+                              onClick={() => {
+                                if (window.confirm(`Force-logout ${s.full_name} from all active devices?`)) {
+                                  forceLogoutMut.mutate(s.id)
+                                }
+                              }}
+                            >
+                              <LogOut className="h-3.5 w-3.5" /> Force Logout
                             </Button>
                             <Button
                               variant={s.is_active ? 'danger' : 'outline'}

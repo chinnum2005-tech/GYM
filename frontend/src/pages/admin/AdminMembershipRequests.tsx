@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  Banknote,
   CheckCircle2,
   Clock,
   Eye,
@@ -17,7 +18,7 @@ import { usePublicSettings } from '../../lib/hooks'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../context/ToastContext'
 import { formatDate, formatINR } from '../../lib/format'
-import { Button, Card, EmptyState, Input, LoadingScreen, Modal, Textarea } from '../../components/ui'
+import { Button, Card, EmptyState, Input, LoadingScreen, Modal, Select, Textarea } from '../../components/ui'
 import type { MembershipRequest, MembershipRequestStatus } from '../../types'
 
 const STATUS_BADGE: Record<MembershipRequestStatus, string> = {
@@ -93,10 +94,13 @@ export const AdminMembershipRequests: React.FC = () => {
 
   // Modal states
   const [sendQrReq, setSendQrReq] = useState<MembershipRequest | null>(null)
+  const [offlineReq, setOfflineReq] = useState<MembershipRequest | null>(null)
   const [approveReq, setApproveReq] = useState<MembershipRequest | null>(null)
   const [rejectReq, setRejectReq] = useState<MembershipRequest | null>(null)
 
   const [adminNotes, setAdminNotes] = useState('')
+  const [offlineMethod, setOfflineMethod] = useState<'CASH_AT_GYM' | 'UPI_AT_GYM' | 'UPI_QR'>('CASH_AT_GYM')
+  const [offlineRef, setOfflineRef] = useState('')
   const [paymentRef, setPaymentRef] = useState('')
   const [verifiedInBank, setVerifiedInBank] = useState(false)
   const [rejectReason, setRejectReason] = useState('')
@@ -129,6 +133,25 @@ export const AdminMembershipRequests: React.FC = () => {
     onSuccess: () => {
       toast.success('UPI QR code shared with the member.')
       setSendQrReq(null)
+      setAdminNotes('')
+      refreshAll()
+    },
+    onError: (err) => toast.error(extractErrorMessage(err)),
+  })
+
+  const recordOfflineMut = useMutation({
+    mutationFn: async () => {
+      if (!offlineReq) return
+      await api.post(`/admin/membership-requests/${offlineReq.id}/record-offline-payment`, {
+        payment_method: offlineMethod,
+        offline_reference: offlineRef.trim(),
+        internal_notes: adminNotes.trim() || undefined,
+      })
+    },
+    onSuccess: () => {
+      toast.success('Offline payment recorded. Verify & approve to activate membership.')
+      setOfflineReq(null)
+      setOfflineRef('')
       setAdminNotes('')
       refreshAll()
     },
@@ -318,6 +341,20 @@ export const AdminMembershipRequests: React.FC = () => {
                             <QrCode className="h-3.5 w-3.5" /> {r.status === 'QR_SENT' ? 'Resend QR' : 'Send QR'}
                           </Button>
                         )}
+                        {canApprove && (r.status === 'REQUESTED' || r.status === 'QR_SENT' || r.status === 'PAYMENT_SUBMITTED') && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setOfflineReq(r)
+                              setOfflineMethod('CASH_AT_GYM')
+                              setOfflineRef('')
+                              setAdminNotes('')
+                            }}
+                          >
+                            <Banknote className="h-3.5 w-3.5" /> Record Offline
+                          </Button>
+                        )}
                         {canApprove && r.status === 'PAYMENT_SUBMITTED' && (
                           <Button
                             variant="secondary"
@@ -446,6 +483,57 @@ export const AdminMembershipRequests: React.FC = () => {
               </Button>
             </div>
           </div>
+        )}
+      </Modal>
+
+      {/* Record Offline Payment Modal */}
+      <Modal
+        open={!!offlineReq}
+        onClose={() => setOfflineReq(null)}
+        title="Record Offline Payment"
+      >
+        {offlineReq && (
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault()
+              recordOfflineMut.mutate()
+            }}
+          >
+            <p className="text-xs text-muted">
+              Record a cash or direct counter UPI payment received for{' '}
+              <strong className="text-white">{offlineReq.customer_name}</strong> —{' '}
+              <strong className="text-accent">{formatINR(offlineReq.final_amount)}</strong> ({offlineReq.plan_name_snapshot}).
+            </p>
+            <Select
+              label="Payment Method"
+              value={offlineMethod}
+              onChange={(e) => setOfflineMethod(e.target.value as 'CASH_AT_GYM' | 'UPI_AT_GYM' | 'UPI_QR')}
+            >
+              <option value="CASH_AT_GYM">Cash at Gym</option>
+              <option value="UPI_AT_GYM">UPI at Gym</option>
+              <option value="UPI_QR">UPI QR</option>
+            </Select>
+            <Input
+              label="Receipt / Transaction Reference"
+              placeholder="e.g. CASH-1042 or UPI UTR..."
+              value={offlineRef}
+              onChange={(e) => setOfflineRef(e.target.value)}
+              required
+            />
+            <Textarea
+              label="Internal Notes (optional)"
+              rows={2}
+              value={adminNotes}
+              onChange={(e) => setAdminNotes(e.target.value)}
+            />
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" type="button" onClick={() => setOfflineReq(null)}>Cancel</Button>
+              <Button type="submit" loading={recordOfflineMut.isPending} disabled={offlineRef.trim().length < 2}>
+                <Banknote className="h-4 w-4" /> Record Payment
+              </Button>
+            </div>
+          </form>
         )}
       </Modal>
 

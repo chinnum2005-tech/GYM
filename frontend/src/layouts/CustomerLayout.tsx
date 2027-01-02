@@ -8,6 +8,7 @@ import {
   Menu,
   QrCode,
   RefreshCw,
+  ShieldCheck,
   User,
   X,
 } from 'lucide-react'
@@ -195,6 +196,7 @@ export const CustomerDashLayout: React.FC = () => {
         { to: '/payments', label: 'Payments', icon: CreditCard },
         { to: '/notifications', label: 'Notifications', icon: Bell },
         { to: '/profile', label: 'Profile', icon: User },
+        { to: '/security', label: 'Security', icon: ShieldCheck },
       ]
     : [
         { to: '/application-status', label: 'Payment Status', icon: QrCode },
@@ -202,6 +204,7 @@ export const CustomerDashLayout: React.FC = () => {
         { to: '/payments', label: 'Payment History', icon: CreditCard },
         { to: '/notifications', label: 'Notifications', icon: Bell },
         { to: '/profile', label: 'Profile', icon: User },
+        { to: '/security', label: 'Security', icon: ShieldCheck },
       ]
 
   return (
